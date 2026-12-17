@@ -135,6 +135,7 @@ export interface CliArgs {
   rawOutput: boolean | undefined;
   acceptRawOutputRisk: boolean | undefined;
   skipTrust: boolean | undefined;
+  trustFolder?: boolean; // AUDITARIA_EXPOSE_MCP
   isCommand: boolean | undefined;
   // AUDITARIA_APPEND_SYSTEM_PROMPT_START
   appendSystemPrompt: string | undefined;
@@ -336,6 +337,12 @@ export async function parseArguments(
           description:
             'Execute the provided prompt and continue in interactive mode',
         })
+        // AUDITARIA_EXPOSE_MCP: trust is scoped to this launch directory.
+        .option('trust-folder', {
+          type: 'boolean',
+          description:
+            'Trust the launch folder for this run only. Does not change saved rules or trust other workspaces.',
+        })
         .option('skip-trust', {
           type: 'boolean',
           description: 'Trust the current workspace for this session.',
@@ -484,7 +491,7 @@ export async function parseArguments(
         .option('expose-mcp', {
           type: 'boolean',
           description:
-            'Expose Auditaria tools as an MCP server on 127.0.0.1:19751 at startup (also via AUDITARIA_EXPOSE_MCP=1).',
+            'Expose Auditaria tools at http://127.0.0.1:19751/mcp at startup (also via AUDITARIA_EXPOSE_MCP=1).',
         })
         .option('mcp-port', {
           type: 'number',

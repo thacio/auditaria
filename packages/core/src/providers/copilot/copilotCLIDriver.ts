@@ -190,6 +190,9 @@ function buildCopilotModelInfos(
 const MODELS_CACHE_MAX_AGE_MS = 12 * 60 * 60 * 1000; // 12h
 const MODELS_REFRESH_TIMEOUT_MS = 30_000;
 let modelsRefreshInFlight: Promise<void> | null = null;
+// AUDITARIA_EXPOSE_MCP: a missing or unauthenticated CLI must not trigger
+// another ACP process on every tool validation when no cache was written.
+let nextModelCheckAt = 0;
 
 function modelsCacheAgeMs(): number {
   try {
@@ -207,6 +210,8 @@ function modelsCacheAgeMs(): number {
  */
 export function refreshCopilotModelsCache(force = false): Promise<void> {
   if (modelsRefreshInFlight) return modelsRefreshInFlight;
+  if (!force && Date.now() < nextModelCheckAt) return Promise.resolve();
+  nextModelCheckAt = Date.now() + 60_000;
   if (!force && modelsCacheAgeMs() < MODELS_CACHE_MAX_AGE_MS) {
     return Promise.resolve();
   }

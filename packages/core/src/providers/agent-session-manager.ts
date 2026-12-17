@@ -8,9 +8,12 @@
 // Manages lifecycle of sub-agent sessions that use alternative LLM providers.
 // Composes ProviderDrivers directly (NOT ProviderManager — no mirroring needed).
 
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { stat } from 'node:fs/promises';
+import type { AgentWorkspace } from './mcp-bridge/agentBridgeContext.js';
 import { readdirSync, statSync, unlinkSync } from 'node:fs';
-import type { ProviderDriver } from './types.js';
+import type { ProviderDriver, CodexReasoningEffort } from './types.js';
 import { ProviderEventType } from './types.js';
 import type { ToolRegistry } from '../tools/tool-registry.js';
 import { ToolExecutorServer } from './mcp-bridge/toolExecutorServer.js';
@@ -44,9 +47,15 @@ export interface AgentSession {
   id: string;
   provider: SessionProviderType;
   model?: string;
+  effort?: CodexReasoningEffort;
+  workspace: string;
   mode: SessionMode;
   allowSubAgents: boolean;
   driver: ProviderDriver;
+  systemContext: string;
+  project?: AgentWorkspace;
+  unregister?: () => void;
+  idleTimer?: NodeJS.Timeout;
   busy: boolean;
   messageCount: number;
   createdAt: number;
@@ -59,9 +68,12 @@ export interface AgentSession {
 }
 
 export interface SessionInfo {
+  nativeSessionId?: string;
   id: string;
   provider: SessionProviderType;
   model?: string;
+  effort?: CodexReasoningEffort;
+  workspace: string;
   mode: SessionMode;
   busy: boolean;
   messageCount: number;
@@ -82,6 +94,8 @@ export interface SessionDetail {
 }
 
 export interface CreateSessionOpts {
+  workspace?: string;
+  effort?: CodexReasoningEffort;
   provider: SessionProviderType;
   sessionId?: string;
   model?: string;
@@ -166,7 +180,9 @@ export class AgentSessionManager {
       auditaria: boolean;
     },
     private readonly toolRegistry?: ToolRegistry,
-    private readonly buildExternalProviderContext?: () => string,
+    private readonly buildExternalProviderContext?: (
+      workspace: string,
+    ) => string,
   ) {
     dbg('constructor', { cwd });
     cleanupStalePromptFiles(cwd);
@@ -187,56 +203,54 @@ export class AgentSessionManager {
   // createSession
   // -------------------------------------------------------------------
 
+  private async resolveWorkspace(input?: string): Promise<string> {
+    if (input === undefined) return this.cwd;
+    if (!input.trim()) throw new Error('workspace must be a directory path.');
+    const cwd = resolve(this.cwd, input);
+    if (!(await stat(cwd).catch(() => undefined))?.isDirectory()) {
+      throw new Error(`Workspace does not exist or is not a directory: ${cwd}`);
+    }
+    return cwd;
+  }
+
   async createSession(opts: CreateSessionOpts): Promise<SessionInfo> {
     this.assertNotDisposed();
-    const { provider, model, systemContext } = opts;
+    const { provider, model, systemContext, effort } = opts;
+    const workspace = await this.resolveWorkspace(opts.workspace);
+    this.assertNotDisposed();
     const mode = opts.mode ?? 'work';
     const allowSubAgents = opts.allowSubAgents ?? false;
     const mainType = this.getMainProviderType();
 
     // Validate: provider is available
     const availability = this.getProviderAvailability();
-    // AUDITARIA_AGENT_SESSION: Map provider type to availability key
     const providerKey =
       provider === 'claude-cli'
         ? 'claude'
         : provider === 'codex-cli'
           ? 'codex'
-          : provider === 'copilot-cli' // AUDITARIA_COPILOT_PROVIDER
+          : provider === 'copilot-cli'
             ? 'copilot'
-            : provider === 'agy-cli' // AUDITARIA_AGY_PROVIDER
+            : provider === 'agy-cli'
               ? 'agy'
               : 'auditaria';
     if (!availability[providerKey]) {
-      const cliName =
-        provider === 'claude-cli'
-          ? 'claude'
-          : provider === 'codex-cli'
-            ? 'codex'
-            : provider === 'copilot-cli' // AUDITARIA_COPILOT_PROVIDER
-              ? 'copilot'
-              : provider === 'agy-cli' // AUDITARIA_AGY_PROVIDER
-                ? 'agy'
-                : 'auditaria';
       throw new Error(
-        `Provider "${provider}" is not available. Make sure the "${cliName}" CLI is installed and on your PATH.`,
+        `Provider "${provider}" is not available. Make sure the "${providerKey}" CLI is installed and on your PATH.`,
       );
     }
 
-    // Generate session ID
-    // AUDITARIA_AGENT_SESSION: Map provider type to prefix
-    const prefix =
-      provider === 'claude-cli'
-        ? 'claude'
-        : provider === 'codex-cli'
-          ? 'codex'
-          : provider === 'copilot-cli' // AUDITARIA_COPILOT_PROVIDER
-            ? 'copilot'
-            : provider === 'agy-cli' // AUDITARIA_AGY_PROVIDER
-              ? 'agy'
-              : 'auditaria';
-    const sessionId = opts.sessionId ?? this.generateId(prefix);
-
+    const sessionId = opts.sessionId ?? this.generateId(providerKey);
+    if (
+      !sessionId.trim() ||
+      /[\\/:*?"<>|]/.test(sessionId) ||
+      (opts.resumeNativeSessionId &&
+        /[\\/:*?"<>|]/.test(opts.resumeNativeSessionId))
+    ) {
+      throw new Error(
+        'Session IDs must be safe file names without path separators.',
+      );
+    }
     if (this.sessions.has(sessionId)) {
       throw new Error(
         `Session "${sessionId}" already exists. Use a different ID or kill the existing session.`,
@@ -255,7 +269,7 @@ export class AgentSessionManager {
     if (mode === 'consult') excludeTools.push(...CONSULT_EXCLUDED_TOOLS);
 
     // Build system context for sub-agent
-    const baseContext = this.buildExternalProviderContext?.() ?? '';
+    const baseContext = this.buildExternalProviderContext?.(workspace) ?? '';
     const subAgentPrompt = buildSubAgentSystemPrompt({
       baseContext,
       sessionId,
@@ -272,32 +286,34 @@ export class AgentSessionManager {
     // AUDITARIA_WORKFLOW: external drivers come from the shared factory
     // (interactive style — the same drivers this manager always used);
     // workflow leaves ask the same factory for the headless style.
+    const bridge =
+      provider !== 'auditaria-cli' ? this.toolExecutorServer : undefined;
+    const scopeId = `agent-${randomUUID()}`;
+    const direct =
+      bridge && (provider === 'codex-cli' || provider === 'claude-cli');
     let driver: ProviderDriver;
-    if (provider === 'auditaria-cli') {
+    if (providerKey === 'auditaria') {
       const { AuditariaCLIDriver } = await import(
         './auditaria/auditariaCLIDriver.js'
       );
       driver = new AuditariaCLIDriver({
         model: model || 'gemini-2.5-pro',
-        cwd: this.cwd,
+        cwd: workspace,
         approvalMode: mode === 'consult' ? 'default' : 'yolo',
         promptFileId: sessionId,
       });
     } else {
-      const family =
-        provider === 'claude-cli'
-          ? 'claude'
-          : provider === 'codex-cli'
-            ? 'codex'
-            : provider === 'copilot-cli'
-              ? 'copilot'
-              : 'agy';
       driver = await createProviderDriver({
-        family,
+        family: providerKey,
         interactionStyle: 'interactive',
-        cwd: this.cwd,
+        cwd: workspace,
         model,
-        toolBridgePort: this.toolExecutorServer?.getPort() ?? undefined,
+        reasoningEffort: effort,
+        toolBridgeUrl: direct
+          ? `http://127.0.0.1:${bridge.getPort()}/mcp/${scopeId}`
+          : undefined,
+        toolBridgeCallId: bridge ? scopeId : undefined,
+        toolBridgePort: bridge?.getPort() ?? undefined,
         toolBridgeScript: this.bridgeScriptPath,
         toolBridgeExclude: excludeTools.length > 0 ? excludeTools : undefined,
         promptFileId: sessionId,
@@ -305,14 +321,19 @@ export class AgentSessionManager {
       });
     }
 
-    if (this.disposed) driver.dispose();
-    this.assertNotDisposed();
+    // Another concurrent create may have completed while the driver loaded.
+    if (this.disposed || this.sessions.has(sessionId)) {
+      driver.dispose();
+      this.assertNotDisposed();
+      throw new Error(`Session "${sessionId}" already exists.`);
+    }
 
     // AUDITARIA_AGENT_SESSION: Resume a stored native CLI session if requested.
     // Must run BEFORE the first sendMessage so the driver emits --resume <id>
     // (Claude) / `codex exec resume <id>` / ACP session/load (Copilot).
     if (opts.resumeNativeSessionId) {
       if (!driver.canResume || !driver.setSessionId) {
+        driver.dispose();
         throw new Error(
           `Provider "${provider}" does not support resuming a stored session.`,
         );
@@ -324,7 +345,31 @@ export class AgentSessionManager {
       });
     }
 
+    // Share a lazy artifact store among live agents in the same project.
+    // The final kill drops the last reference, even on a long-lived MCP host.
+    const project =
+      workspace === this.cwd
+        ? undefined
+        : (Array.from(this.sessions.values()).find(
+            (s) => s.workspace === workspace,
+          )?.project ?? { cwd: workspace });
+    const unregister = bridge?.registerAgent(scopeId, {
+      project,
+      excluded: new Set(excludeTools),
+      caller: () => {
+        const nativeSessionId = driver.getSessionId();
+        return nativeSessionId &&
+          (providerKey === 'claude' || providerKey === 'codex')
+          ? { provider: providerKey, nativeSessionId }
+          : undefined;
+      },
+    });
     const session: AgentSession = {
+      project,
+      unregister,
+      workspace,
+      effort,
+      systemContext: subAgentPrompt,
       id: sessionId,
       provider,
       model,
@@ -340,10 +385,6 @@ export class AgentSessionManager {
 
     this.sessions.set(sessionId, session);
     dbg('created session', { id: sessionId, provider, model, mode });
-
-    // Store the system prompt — it will be passed on the first sendMessage call
-    (session as AgentSession & { _systemContext?: string })._systemContext =
-      subAgentPrompt;
 
     return this.toSessionInfo(session);
   }
@@ -376,6 +417,7 @@ export class AgentSessionManager {
       );
     }
 
+    clearTimeout(session.idleTimer);
     session.busy = true;
     // AUDITARIA_AGENT_SESSION: Track initial message (raw LLM prompt, not driver-modified)
     if (session.messageCount === 0) {
@@ -385,11 +427,7 @@ export class AgentSessionManager {
     try {
       // Pass system context on every call — some drivers (auditaria, claude) don't
       // persist --append-system-prompt-file across --resume sessions.
-      const systemContext = (
-        session as AgentSession & { _systemContext?: string }
-      )._systemContext;
-
-      const responseText: string[] = [];
+      const systemContext = session.systemContext;
       const toolsUsed = new Map<string, number>();
       let lastUpdateTime = 0;
 
@@ -403,9 +441,8 @@ export class AgentSessionManager {
       for await (const event of generator) {
         switch (event.type) {
           case ProviderEventType.Content: {
-            responseText.push(event.text);
-            // AUDITARIA_AGENT_SESSION: Update streaming buffer for get action inspection
-            session.partialOutput = responseText.join('');
+            // Append once. Rejoining every chunk made large turns quadratic.
+            session.partialOutput += event.text;
             // Throttle updateOutput to every 200ms
             const now = Date.now();
             if (updateOutput && now - lastUpdateTime > 200) {
@@ -435,8 +472,7 @@ export class AgentSessionManager {
             break;
           }
           case ProviderEventType.Error: {
-            responseText.push(`\n\n[Error: ${event.message}]`);
-            session.partialOutput = responseText.join('');
+            session.partialOutput += `\n\n[Error: ${event.message}]`;
             break;
           }
           // Thinking, ToolResult, Finished — we don't need to expose these
@@ -449,7 +485,7 @@ export class AgentSessionManager {
       session.lastMessageAt = Date.now();
 
       // Build final response
-      let response = responseText.join('');
+      let response = session.partialOutput;
 
       // Append tool usage summary if any tools were used
       if (toolsUsed.size > 0) {
@@ -461,11 +497,24 @@ export class AgentSessionManager {
 
       // AUDITARIA_AGENT_SESSION: Store last response and clear streaming buffer
       session.lastResponse = response;
-      session.partialOutput = undefined;
-
       return response;
     } finally {
+      session.partialOutput = undefined;
       session.busy = false;
+      // Opt in when running many agents. A live PTY may own background
+      // tasks, so leave persistent sessions alone unless configured.
+      const ms = Number(process.env['AUDITARIA_AGENT_IDLE_MS']);
+      if (
+        session.driver.releaseIdleProcess &&
+        Number.isInteger(ms) &&
+        ms > 0 &&
+        ms <= 2_147_483_647 &&
+        this.sessions.get(sessionId) === session
+      ) {
+        session.idleTimer = setTimeout(() => {
+          if (!session.busy) session.driver.releaseIdleProcess?.();
+        }, ms).unref();
+      }
     }
   }
 
@@ -507,17 +556,22 @@ export class AgentSessionManager {
       throw new Error(`Session "${sessionId}" not found.`);
     }
 
-    session.driver.dispose();
+    clearTimeout(session.idleTimer);
+    session.unregister?.();
     this.sessions.delete(sessionId);
+    session.driver.dispose();
     dbg('killed session', sessionId);
   }
 
   // AUDITARIA_AGENT_SESSION: Discover stored CLI sessions on disk.
   // Delegates to session-discovery.ts; default scope is the manager's cwd.
   async discoverStoredSessions(
-    opts: DiscoverOptions = {},
+    opts: DiscoverOptions & { workspace?: string } = {},
   ): Promise<SessionPreview[]> {
-    return discoverSessionsImpl(this.cwd, opts);
+    return discoverSessionsImpl(
+      await this.resolveWorkspace(opts.workspace),
+      opts,
+    );
   }
 
   disposeAll(): void {
@@ -608,6 +662,9 @@ export class AgentSessionManager {
     return {
       id: session.id,
       provider: session.provider,
+      nativeSessionId: session.driver.getSessionId(),
+      workspace: session.workspace,
+      effort: session.effort,
       model: session.model,
       mode: session.mode,
       busy: session.busy,

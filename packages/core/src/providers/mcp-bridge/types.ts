@@ -12,6 +12,7 @@ export interface BridgeableToolSchema {
 
 export interface ToolExecuteRequest {
   tool: string;
+  caller?: import('./agentBridgeContext.js').BridgeCaller;
   params: Record<string, unknown>;
   callId?: string; // AUDITARIA_WORKFLOW: the bridge's --call-id, for StructuredOutput
 }

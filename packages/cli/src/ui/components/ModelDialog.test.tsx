@@ -41,27 +41,8 @@ const {
 vi.mock('@google/gemini-cli-core', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('@google/gemini-cli-core')>();
-  const allEfforts = ['low', 'medium', 'high', 'xhigh'] as const;
-  const miniEfforts = ['low', 'medium', 'high'] as const;
-  const getSupportedCodexReasoningEfforts = (
-    model?: string,
-  ): ReadonlyArray<(typeof allEfforts)[number]> =>
-    model === 'gpt-5.4-mini' ? miniEfforts : allEfforts;
-  const clampCodexReasoningEffortForModel = (
-    model: string | undefined,
-    effort: (typeof allEfforts)[number],
-  ) => {
-    const supported = getSupportedCodexReasoningEfforts(model);
-    if (supported.includes(effort)) return effort;
-    return supported[supported.length - 1];
-  };
-
   return {
     ...actual,
-    // AUDITARIA_CODEX_PROVIDER: Codex reasoning effort mocks
-    CODEX_REASONING_EFFORTS: allEfforts,
-    getSupportedCodexReasoningEfforts,
-    clampCodexReasoningEffortForModel,
     // AUDITARIA_CODEX_PROVIDER: pin the submenu to modelCatalog's static
     // fallback — the real reader would pull in whatever models the machine
     // running the tests happens to have in $CODEX_HOME/models_cache.json.
@@ -135,6 +116,14 @@ describe('<ModelDialog />', () => {
     getDisplayModel: mockGetDisplayModel,
     getProviderConfig: mockGetProviderConfig,
     getWorkingDir: mockGetWorkingDir,
+    getProviderAvailability: () => ({
+      codex: true,
+      claude: true,
+      copilot: false,
+      agy: false,
+      auditaria: true,
+    }),
+    getCustomProviders: () => [],
     getIdeMode: () => false,
     getGemini31LaunchedSync: mockGetGemini31LaunchedSync,
     getProModelNoAccess: mockGetProModelNoAccess,
@@ -184,22 +173,22 @@ describe('<ModelDialog />', () => {
     return result;
   };
 
-  const waitForUpdate = () =>
-    new Promise((resolve) => setTimeout(resolve, 150));
   const downArrow = '\u001B[B';
   const rightArrow = '\u001B[C';
 
-  const openCodexView = async (
-    stdin: Awaited<ReturnType<typeof renderComponent>>['stdin'],
-  ) => {
-    stdin.write(downArrow);
-    await waitForUpdate();
-    stdin.write(downArrow);
-    await waitForUpdate();
-    stdin.write(downArrow);
-    await waitForUpdate();
-    stdin.write('\r');
-    await waitForUpdate();
+  const openCodexView = async () => {
+    const { stdin, lastFrame, waitUntilReady } = await renderComponent();
+    const press = async (key: string) => {
+      await act(async () => {
+        stdin.write(key);
+      });
+      await waitUntilReady();
+    };
+    for (const key of [downArrow, downArrow, downArrow, '\r']) await press(key);
+    await waitFor(() =>
+      expect(lastFrame()).toContain('Select OpenAI Codex Model'),
+    );
+    return { press, lastFrame };
   };
 
   it('renders the initial "main" view correctly', async () => {
@@ -423,62 +412,42 @@ describe('<ModelDialog />', () => {
   });
 
   it('shows Codex thinking bars inline and updates intensity with arrows', async () => {
-    const { lastFrame, stdin } = await renderComponent();
-
-    await openCodexView(stdin);
+    const { press, lastFrame } = await openCodexView();
 
     expect(lastFrame()).toContain('Select OpenAI Codex Model');
-    expect(lastFrame()).toContain('||||');
-    expect(lastFrame()).toContain('Thinking intensity: Extra High');
-
-    stdin.write(rightArrow);
-    await waitForUpdate();
-
-    expect(lastFrame()).toContain('Thinking intensity: Low');
+    expect(lastFrame()).toContain('GPT-6.3 Astra');
+    expect(lastFrame()).toContain('Thinking intensity: xhigh');
+    await press(rightArrow);
+    expect(lastFrame()).toContain('Thinking intensity: max');
   });
 
-  it('clamps Codex thinking to model-supported max for gpt-5.4-mini', async () => {
-    const { lastFrame, stdin } = await renderComponent();
-
-    await openCodexView(stdin);
-    expect(lastFrame()).toContain('Thinking intensity: Extra High');
-
-    // Move highlight to GPT-5.4 Mini — index 6 of the codex submenu fallback
-    // (auto, 5.6 Sol, 5.6 Terra, 5.6 Luna, 5.5, 5.4, 5.4 Mini).
-    for (let i = 0; i < 6; i++) {
-      stdin.write(downArrow);
-      await waitForUpdate();
+  it('clamps Codex persistent effort to ultra on the previous Astra', async () => {
+    const { press, lastFrame } = await openCodexView();
+    await press(downArrow);
+    for (let i = 0; i < 3; i++) {
+      await press(rightArrow);
     }
-
-    expect(lastFrame()).toContain('Thinking intensity: High');
-    expect(lastFrame()).toContain('Supported range: Low - High');
-
-    stdin.write('\r');
-    await waitForUpdate();
-
+    expect(lastFrame()).toContain('Thinking intensity: persistent');
+    await press(downArrow);
+    expect(lastFrame()).toContain('Thinking intensity: ultra');
+    await press('\r');
     expect(mockSetProviderConfig).toHaveBeenCalledWith(
       {
         type: 'codex-cli',
-        model: 'gpt-5.4-mini',
+        model: 'gpt-6.2-astra',
         cwd: 'C:/projects/auditaria',
-        options: {
-          reasoningEffort: 'high',
-        },
+        options: { reasoningEffort: 'ultra' },
       },
       true,
     );
   });
 
   it('applies selected Codex thinking intensity to provider config', async () => {
-    const { stdin } = await renderComponent();
+    const { press } = await openCodexView();
 
-    await openCodexView(stdin);
+    await press(rightArrow); // xhigh -> max
 
-    stdin.write(rightArrow); // Medium -> High
-    await waitForUpdate();
-
-    stdin.write('\r'); // Select "Auto"
-    await waitForUpdate();
+    await press('\r'); // Select "Auto"
 
     expect(mockSetProviderConfig).toHaveBeenCalledWith(
       {
@@ -486,7 +455,7 @@ describe('<ModelDialog />', () => {
         model: undefined,
         cwd: 'C:/projects/auditaria',
         options: {
-          reasoningEffort: 'low',
+          reasoningEffort: 'max',
         },
       },
       true,
@@ -495,13 +464,9 @@ describe('<ModelDialog />', () => {
   });
 
   it('persists Codex provider selection when persist mode is enabled', async () => {
-    const { stdin } = await renderComponent();
-
-    await openCodexView(stdin);
-    stdin.write('\t'); // Enable persist mode
-    await waitForUpdate();
-    stdin.write('\r'); // Select "Auto"
-    await waitForUpdate();
+    const { press } = await openCodexView();
+    await press('\t'); // Enable persist mode
+    await press('\r'); // Select "Auto"
 
     expect(mockSetProviderConfig).toHaveBeenCalledWith(
       {

@@ -9,6 +9,14 @@
 // session management, Bridgeable for MCP).
 
 import type { FunctionDeclaration } from '@google/genai';
+import { resolve } from 'node:path';
+import { bridgeContext } from '../providers/mcp-bridge/agentBridgeContext.js';
+import {
+  CODEX_REASONING_EFFORTS,
+  CLAUDE_REASONING_EFFORTS,
+  getSupportedCodexReasoningEfforts,
+  type CodexReasoningEffort,
+} from '../providers/types.js';
 import type { Config } from '../config/config.js';
 import { isRecord } from '../utils/markdownUtils.js';
 import type { MessageBus } from '../confirmation-bus/message-bus.js';
@@ -37,6 +45,7 @@ const ACTIONS = [
   'kill',
   'resume',
   'discover',
+  'current',
 ] as const;
 type Action = (typeof ACTIONS)[number];
 
@@ -77,7 +86,35 @@ const buildModelProperty = () => ({
   enum: allModelIds(),
 });
 
+// AUDITARIA_AGENT_SESSION: compactly describe exceptions to the full scale.
+function buildEffortProperty() {
+  const groups = new Map<string, string[]>();
+  for (const model of getProviderModelIds('codex')) {
+    const key = getSupportedCodexReasoningEfforts(model).join(', ');
+    const models = groups.get(key) ?? [];
+    models.push(model);
+    groups.set(key, models);
+  }
+  return {
+    type: 'string',
+    enum: ['', ...CODEX_REASONING_EFFORTS],
+    description: [
+      'Optional on create/resume. Omit or leave empty to inherit the CLI default. xhigh means extra high.',
+      'Claude Code supports ' +
+        CLAUDE_REASONING_EFFORTS.join(', ') +
+        ' (ultra enables ultracode).',
+      ...Array.from(
+        groups,
+        ([levels, models]) =>
+          'Codex ' + models.join(', ') + ' supports ' + levels + '.',
+      ),
+    ].join(' '),
+  };
+}
+
 interface ExternalAgentSessionParams {
+  effort?: CodexReasoningEffort | '';
+  workspace?: string;
   action: Action;
   provider?: string;
   session_id?: string;
@@ -102,8 +139,12 @@ interface ExternalAgentSessionParams {
 // Tool description
 // -------------------------------------------------------------------
 
-const buildDescription =
-  () => `Manage sessions with alternative LLM providers as external sub-agents. Each sub-agent runs in its own session with its own conversation context and access to Auditaria's tools (file ops, search, browser, etc.).
+const buildDescription = (
+  workspace: string,
+) => `Manage sessions with alternative LLM providers as external sub-agents. Each sub-agent runs in its own session with its own conversation context and access to Auditaria's tools (file ops, search, browser, etc.).
+
+Default workspace: ${workspace}. Set workspace on create/resume to run in another project, including outside this folder. Use an absolute path on the Auditaria host. Each session keeps that directory. Set effort only to override the Codex or Claude Code default.
+Use current for the calling chat's native_session_id. Use list or get for a managed agent's native_session_id once its CLI has started. Use the local session_id for send/get/kill.
 
 Available providers:
 - "claude" — Claude Code CLI (${ids('claude')})
@@ -126,7 +167,8 @@ Actions:
 - get: Deep inspect a single session. Shows: full custom system context, full initial prompt, and paginated output with line numbers. Works on busy sessions too — shows live streaming output so you can check progress without waiting. Output uses tail mode by default (last 50 lines); use output_offset/output_limit to navigate. Use output_offset=0 to read from the start.
 - kill: Terminate a session and free its resources.
 - resume: Open a stored CLI session by its native session ID. Requires provider + native_session_id. Use discover first to find IDs. Works for Claude, Codex, and Copilot (not auditaria — Gemini sessions are not resumable).
-- discover: List stored CLI sessions on disk for the current cwd, sorted newest-first. Returns native session IDs you can feed to resume. Optional filters: provider, query (substring of title/prompts), limit (default 20), all_projects (default false).
+- current: Return the caller’s native chat ID when available.
+- discover: List stored CLI sessions on disk for workspace (default above), sorted newest-first. Returns native session IDs you can feed to resume. Optional filters: provider, query (substring of ID/title/prompts), limit (default 20), all_projects (default false).
 
 Permission modes (set on create):
 - "work" (default): Full access — sub-agent can read, write, edit files, run commands, and use all available tools. Use when delegating actual work.
@@ -163,24 +205,39 @@ export class ExternalAgentSessionTool extends BaseDeclarativeTool<
     return true;
   }
 
+  private cachedParameters?: { key: string; schema: object };
+
   // AUDITARIA_AGENT_SESSION: the tool instance lives for the whole session
   // but the Codex/Copilot model lists are refreshed in the background —
   // rebuild the advertised description and model enum on every read so
   // function declarations (and MCP tools/list) always carry the CURRENT
   // lists, the same ones the /model menu shows.
   override getSchema(modelId?: string): FunctionDeclaration {
-    const base = super.getSchema(modelId);
-    const params = isRecord(base.parametersJsonSchema)
-      ? base.parametersJsonSchema
-      : {};
-    const props = isRecord(params['properties']) ? params['properties'] : {};
+    const model = buildModelProperty();
+    const effort = buildEffortProperty();
+    const key = JSON.stringify([model, effort]);
+    // Ajv caches by object identity. Only replace the parameter schema when
+    // the catalog changes, never for a different caller's workspace.
+    if (this.cachedParameters?.key !== key) {
+      const params = super.getSchema(modelId).parametersJsonSchema;
+      const props =
+        isRecord(params) && isRecord(params['properties'])
+          ? params['properties']
+          : {};
+      this.cachedParameters = {
+        key,
+        schema: {
+          ...(isRecord(params) ? params : {}),
+          properties: { ...props, model, effort },
+        },
+      };
+    }
+    const cwd =
+      bridgeContext.getStore()?.project?.cwd ?? this.config.getWorkingDir();
     return {
-      ...base,
-      description: buildDescription(),
-      parametersJsonSchema: {
-        ...params,
-        properties: { ...props, model: buildModelProperty() },
-      },
+      name: this.name,
+      description: buildDescription(cwd),
+      parametersJsonSchema: this.cachedParameters.schema,
     };
   }
 
@@ -191,7 +248,7 @@ export class ExternalAgentSessionTool extends BaseDeclarativeTool<
     super(
       ExternalAgentSessionTool.Name,
       'ExternalAgentSession',
-      buildDescription(),
+      buildDescription(config.getWorkingDir()),
       Kind.Other,
       {
         type: 'object',
@@ -218,6 +275,12 @@ export class ExternalAgentSessionTool extends BaseDeclarativeTool<
               'The message to send to the sub-agent. Required for "send".',
           },
           model: buildModelProperty(),
+          effort: buildEffortProperty(),
+          workspace: {
+            type: 'string',
+            description:
+              'Existing working directory on the Auditaria host for create, resume or discover. Relative paths resolve from the default workspace. Omit to use the default.',
+          },
           mode: {
             type: 'string',
             description:
@@ -254,7 +317,7 @@ export class ExternalAgentSessionTool extends BaseDeclarativeTool<
           query: {
             type: 'string',
             description:
-              'For "discover" action only. Case-insensitive substring filter applied to session title and prompts.',
+              'For "discover" action only. Case-insensitive substring filter applied to native session ID, title and prompts.',
           },
           limit: {
             type: 'number',
@@ -264,15 +327,15 @@ export class ExternalAgentSessionTool extends BaseDeclarativeTool<
           all_projects: {
             type: 'boolean',
             description:
-              'For "discover" action only. When true, scan sessions across all project directories instead of just the current cwd. Default: false.',
+              'For "discover" action only. When true, scan sessions across all project directories instead of just the selected workspace. Default: false.',
           },
         },
         required: ['action'],
         additionalProperties: false,
       },
       messageBus,
+      true, // isOutputMarkdown
       true, // canUpdateOutput — stream sub-agent responses
-      false, // markdownOutput
     );
   }
 
@@ -284,7 +347,31 @@ export class ExternalAgentSessionTool extends BaseDeclarativeTool<
     }
 
     if (params.action === 'create' && !params.provider) {
-      return 'provider is required for "create" action. Options: "claude", "codex", "agy", "auditaria"';
+      return 'provider is required for "create" action. Options: "claude", "codex", "copilot", "agy", "auditaria"';
+    }
+
+    const starting = params.action === 'create' || params.action === 'resume';
+    if (
+      params.workspace !== undefined &&
+      !starting &&
+      params.action !== 'discover'
+    ) {
+      return 'workspace is only supported on create, resume and discover.';
+    }
+    if (params.effort) {
+      if (
+        !starting ||
+        (params.provider !== 'codex' && params.provider !== 'claude')
+      ) {
+        return 'effort is only supported on create or resume for codex and claude.';
+      }
+      const levels: readonly CodexReasoningEffort[] =
+        params.provider === 'claude'
+          ? CLAUDE_REASONING_EFFORTS
+          : getSupportedCodexReasoningEfforts(params.model);
+      if (!levels.includes(params.effort)) {
+        return `Unsupported effort "${params.effort}" for ${params.provider} ${params.model ?? 'auto'}. Options: ${levels.join(', ')}.`;
+      }
     }
 
     if (params.action === 'send') {
@@ -310,6 +397,8 @@ export class ExternalAgentSessionTool extends BaseDeclarativeTool<
         return 'provider is required for "resume" action. Options: "claude", "codex"';
       if (!params.native_session_id)
         return 'native_session_id is required for "resume" action. Use the "discover" action to find one.';
+      if (params.provider === 'agy')
+        return 'Antigravity does not support resume.';
       if (params.provider === 'auditaria') {
         return 'provider "auditaria" cannot be resumed — Auditaria/Gemini sub-agent sessions do not support cross-restart resume.';
       }
@@ -344,7 +433,7 @@ export class ExternalAgentSessionTool extends BaseDeclarativeTool<
     // Validate model matches provider — ONE rule over the shared live list
     // (AUDITARIA_AGENT_SESSION: the same ids /model offers).
     if (
-      params.action === 'create' &&
+      starting &&
       params.model &&
       params.model !== 'auto' &&
       params.provider
@@ -419,6 +508,8 @@ class ExternalAgentSessionInvocation extends BaseToolInvocation<
         return `Kill session ${session_id}`;
       case 'resume':
         return `Resume stored ${provider} session ${native_session_id}`;
+      case 'current':
+        return 'Identify the calling chat session';
       case 'discover':
         return `Discover stored CLI sessions${provider ? ` (${provider})` : ''}`;
       default:
@@ -429,10 +520,31 @@ class ExternalAgentSessionInvocation extends BaseToolInvocation<
   async execute(options: ExecuteOptions): Promise<ToolResult> {
     const { abortSignal: signal, updateOutput } = options;
     try {
+      if (this.params.action === 'current') {
+        const bridge = bridgeContext.getStore();
+        const type = bridge ? undefined : this.config.getProviderConfig()?.type;
+        const nativeSessionId = bridge
+          ? bridge.caller?.nativeSessionId
+          : this.config.getProviderManager()?.getDriverSessionId();
+        const provider = bridge
+          ? bridge.caller?.provider
+          : type === 'claude-cli'
+            ? 'claude'
+            : type === 'codex-cli'
+              ? 'codex'
+              : undefined;
+        const text =
+          provider && nativeSessionId
+            ? `provider=${provider}, native_session_id=${nativeSessionId}`
+            : 'Caller ID unavailable. The client did not supply a Codex thread or Claude Code session ID. Use discover with workspace and query to find stored chats.';
+        return { llmContent: text, returnDisplay: text };
+      }
+
       const manager = this.config.getAgentSessionManager();
 
       switch (this.params.action) {
         case 'create':
+        case 'resume':
           return await this.executeCreate(manager);
         case 'send':
           return await this.executeSend(manager, signal, updateOutput);
@@ -442,8 +554,6 @@ class ExternalAgentSessionInvocation extends BaseToolInvocation<
           return this.executeGet(manager);
         case 'kill':
           return this.executeKill(manager);
-        case 'resume':
-          return await this.executeResume(manager);
         case 'discover':
           return await this.executeDiscover(manager);
         default:
@@ -474,28 +584,9 @@ class ExternalAgentSessionInvocation extends BaseToolInvocation<
   private async executeCreate(
     manager: import('../providers/agent-session-manager.js').AgentSessionManager,
   ): Promise<ToolResult> {
-    // Map short names to driver types
-    const providerMap: Record<
-      string,
-      'claude-cli' | 'codex-cli' | 'agy-cli' | 'auditaria-cli'
-    > = {
-      claude: 'claude-cli',
-      codex: 'codex-cli',
-      agy: 'agy-cli', // AUDITARIA_AGY_PROVIDER
-      auditaria: 'auditaria-cli', // AUDITARIA_AGENT_SESSION
-    };
-
-    const provider = providerMap[this.params.provider!];
-    if (!provider) {
-      return {
-        llmContent: `Unknown provider "${this.params.provider}". Options: claude, codex, agy, auditaria`,
-        returnDisplay: `Unknown provider: ${this.params.provider}`,
-        error: {
-          message: `Unknown provider: ${this.params.provider}`,
-          type: ToolErrorType.INVALID_TOOL_PARAMS,
-        },
-      };
-    }
+    const key = asProviderModelKey(this.params.provider!);
+    if (!key) throw new Error('Unknown provider: ' + this.params.provider);
+    const provider = `${key}-cli` as const;
 
     // Map 'auto' to undefined (let the CLI use its default)
     const model = this.params.model === 'auto' ? undefined : this.params.model;
@@ -503,6 +594,8 @@ class ExternalAgentSessionInvocation extends BaseToolInvocation<
     const info = await manager.createSession({
       provider,
       sessionId: this.params.session_id,
+      workspace: this.workspace,
+      effort: this.params.effort || undefined,
       model,
       mode: this.params.mode === 'consult' ? 'consult' : 'work',
       allowSubAgents: this.params.allow_sub_agents ?? false,
@@ -516,6 +609,11 @@ class ExternalAgentSessionInvocation extends BaseToolInvocation<
         ? `Sub-agent session created and resumed stored session "${this.params.native_session_id}".`
         : `Sub-agent session created successfully.`,
       `- Session ID: ${info.id}`,
+      `- Workspace: ${info.workspace}`,
+      `- Effort: ${info.effort ?? 'CLI default'}`,
+      ...(info.nativeSessionId
+        ? [`- native_session_id: ${info.nativeSessionId}`]
+        : []),
       `- Provider: ${info.provider}`,
       `- Model: ${info.model || 'auto'}`,
       `- Mode: ${info.mode}`,
@@ -531,52 +629,11 @@ class ExternalAgentSessionInvocation extends BaseToolInvocation<
     };
   }
 
-  // AUDITARIA_AGENT_SESSION: Resume a stored CLI session.
-  // Thin wrapper around createSession that requires native_session_id.
-  private async executeResume(
-    manager: import('../providers/agent-session-manager.js').AgentSessionManager,
-  ): Promise<ToolResult> {
-    const providerMap: Record<string, 'claude-cli' | 'codex-cli'> = {
-      claude: 'claude-cli',
-      codex: 'codex-cli',
-    };
-    const provider = providerMap[this.params.provider!];
-    if (!provider) {
-      return {
-        llmContent: `Cannot resume provider "${this.params.provider}". Options: claude, codex`,
-        returnDisplay: `Cannot resume: ${this.params.provider}`,
-        error: {
-          message: `Cannot resume provider: ${this.params.provider}`,
-          type: ToolErrorType.INVALID_TOOL_PARAMS,
-        },
-      };
-    }
-
-    const model = this.params.model === 'auto' ? undefined : this.params.model;
-    const info = await manager.createSession({
-      provider,
-      sessionId: this.params.session_id,
-      model,
-      mode: this.params.mode === 'consult' ? 'consult' : 'work',
-      allowSubAgents: this.params.allow_sub_agents ?? false,
-      systemContext: this.params.system_context,
-      resumeNativeSessionId: this.params.native_session_id!,
-    });
-
-    const result = [
-      `Resumed stored ${info.provider} session.`,
-      `- Native session: ${this.params.native_session_id}`,
-      `- Local session ID: ${info.id}`,
-      `- Model: ${info.model || 'auto'}`,
-      `- Mode: ${info.mode}`,
-      ``,
-      `Use action "send" with session_id="${info.id}" to continue the conversation.`,
-    ].join('\n');
-
-    return {
-      llmContent: result,
-      returnDisplay: `Resumed ${info.provider} session: ${this.params.native_session_id}`,
-    };
+  private get workspace(): string | undefined {
+    const parent = bridgeContext.getStore()?.project?.cwd;
+    const path = this.params.workspace;
+    if (!parent || path === undefined || !path.trim()) return path ?? parent;
+    return resolve(parent, path);
   }
 
   // AUDITARIA_AGENT_SESSION: List stored CLI sessions on disk so the LLM can pick one to resume.
@@ -589,6 +646,7 @@ class ExternalAgentSessionInvocation extends BaseToolInvocation<
         : undefined;
     const previews = await manager.discoverStoredSessions({
       provider: providerFilter,
+      workspace: this.workspace,
       limit: this.params.limit,
       query: this.params.query,
       allProjects: this.params.all_projects ?? false,
@@ -622,7 +680,13 @@ class ExternalAgentSessionInvocation extends BaseToolInvocation<
         p.lastPrompt && p.lastPrompt !== p.firstPrompt
           ? `\n     last:  ${truncate(p.lastPrompt, 120)}`
           : '';
-      return head + titleLine + firstLine + lastLine;
+      return (
+        head +
+        (p.cwd ? '\n     workspace: ' + p.cwd : '') +
+        titleLine +
+        firstLine +
+        lastLine
+      );
     });
 
     const result = [
@@ -671,6 +735,8 @@ class ExternalAgentSessionInvocation extends BaseToolInvocation<
     const lines = sessions.map((s) => {
       const age = Math.round((Date.now() - s.createdAt) / 1000);
       let line = `- ${s.id}: provider=${s.provider}, model=${s.model || 'auto'}, mode=${s.mode}, busy=${s.busy}, messages=${s.messageCount}, age=${age}s`;
+      line += `, workspace=${s.workspace}, effort=${s.effort ?? 'default'}`;
+      if (s.nativeSessionId) line += `, native_session_id=${s.nativeSessionId}`;
       // AUDITARIA_AGENT_SESSION: Include truncated context/prompt so LLM can recall session purpose after compression
       if (s.customSystemContext) {
         const truncated =
@@ -721,6 +787,11 @@ class ExternalAgentSessionInvocation extends BaseToolInvocation<
 
     // Session metadata
     sections.push(`Session: ${info.id}`);
+    sections.push(
+      `Workspace: ${info.workspace}, Effort: ${info.effort ?? 'default'}`,
+    );
+    if (info.nativeSessionId)
+      sections.push(`native_session_id: ${info.nativeSessionId}`);
     sections.push(
       `Provider: ${info.provider}, Model: ${info.model || 'auto'}, Mode: ${info.mode}`,
     );

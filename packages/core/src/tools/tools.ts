@@ -522,13 +522,16 @@ export abstract class DeclarativeTool<
     return undefined;
   }
 
+  // AUDITARIA_EXPOSE_MCP: Ajv holds compiled schemas by object identity.
+  // Reuse the augmented static schema across repeated tool calls.
+  private schemaWithWait?: unknown;
+
   getSchema(_modelId?: string): FunctionDeclaration {
     return {
       name: this.name,
       description: this.description,
-      parametersJsonSchema: this.addWaitForPreviousParameter(
-        this.parameterSchema,
-      ),
+      parametersJsonSchema: (this.schemaWithWait ??=
+        this.addWaitForPreviousParameter(this.parameterSchema)),
     };
   }
 

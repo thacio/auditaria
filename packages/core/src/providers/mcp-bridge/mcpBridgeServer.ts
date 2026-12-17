@@ -11,6 +11,7 @@ import {
   CallToolRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import { Agent, fetch as undiciFetch } from 'undici';
+import { callerFromMeta, type BridgeCaller } from './agentBridgeContext.js';
 import type { BridgeableToolSchema, ToolExecuteResponse } from './types.js';
 
 // AUDITARIA: Tool invocations can legitimately run for many minutes (sub-agent
@@ -75,11 +76,12 @@ async function fetchTools(): Promise<BridgeableToolSchema[]> {
 async function executeTool(
   toolName: string,
   params: Record<string, unknown>,
+  caller?: BridgeCaller,
 ): Promise<ToolExecuteResponse> {
   const res = await undiciFetch(`${BASE_URL}/execute`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ tool: toolName, params, callId: CALL_ID }), // AUDITARIA_WORKFLOW
+    body: JSON.stringify({ tool: toolName, params, callId: CALL_ID, caller }), // AUDITARIA_WORKFLOW
     dispatcher: longLivedDispatcher,
   });
   if (!res.ok)
@@ -89,19 +91,13 @@ async function executeTool(
 }
 
 async function main() {
-  // Fetch available tools before setting up MCP handlers
-  let tools: BridgeableToolSchema[];
-  try {
-    tools = await fetchTools();
-  } catch (e) {
-    process.stderr.write(
-      `Failed to connect to Auditaria tool executor at ${BASE_URL}: ${e}\n`,
-    );
-    process.exit(1);
-  }
-
-  if (tools.length === 0) {
-    process.stderr.write('No bridgeable tools found\n');
+  // Keep only the allow-list between calls. Refresh on every tools/list
+  // so a long-lived stdio client sees new models and workspace metadata.
+  let names: Set<string> | undefined;
+  async function list() {
+    const tools = await fetchTools();
+    names = new Set(tools.map((tool) => tool.name));
+    return tools;
   }
 
   const server = new Server(
@@ -111,7 +107,7 @@ async function main() {
 
   // Register list_tools handler — returns tool schemas from Auditaria
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: tools.map((t) => ({
+    tools: (await list()).map((t) => ({
       name: t.name,
       description: t.description,
       // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion -- API contract
@@ -122,8 +118,8 @@ async function main() {
   // Register call_tool handler — delegates execution to Auditaria
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const { name, arguments: args } = request.params;
-    const tool = tools.find((t) => t.name === name);
-    if (!tool) {
+    if (!names) await list();
+    if (!names?.has(name)) {
       return {
         content: [{ type: 'text' as const, text: `Unknown tool: ${name}` }],
         isError: true,
@@ -131,7 +127,11 @@ async function main() {
     }
 
     try {
-      const result = await executeTool(name, args || {});
+      const result = await executeTool(
+        name,
+        args || {},
+        callerFromMeta(request.params._meta),
+      );
       return {
         content: [{ type: 'text' as const, text: result.content }],
         isError: result.isError,

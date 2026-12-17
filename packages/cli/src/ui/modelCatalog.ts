@@ -16,6 +16,8 @@ import {
   getSupportedReasoningEfforts, // AUDITARIA_PROVIDER_EFFORT
   getReasoningEffortDisplay, // AUDITARIA_PROVIDER_EFFORT
   getCodexCatalogModels,
+  getCodexModelDisplayName,
+  CODEX_MODEL_IDS,
   getCachedAgyModels, // AUDITARIA_AGY_PROVIDER, // AUDITARIA_CODEX_PROVIDER
   type ProviderReasoningEffort, // AUDITARIA_PROVIDER_EFFORT
 } from '@google/gemini-cli-core';
@@ -77,75 +79,15 @@ export const CLAUDE_SUBMENU_OPTIONS: readonly ProviderSubmenuOption[] = [
   },
 ];
 
-/**
- * Offline fallback for the Codex submenu — a snapshot of the `visibility:
- * "list"` models in Codex's own `models_cache.json`. `getCodexModelOptions()`
- * prefers that file when the user has a Codex install; this is what we show
- * when they don't (or when it can't be read).
- */
-export const CODEX_FALLBACK_OPTIONS: readonly ProviderSubmenuOption[] = [
-  {
-    value: `${CODEX_PREFIX}auto`,
-    title: 'Auto',
-    description: "Uses Codex's default model",
-    key: 'codex-auto',
-    model: undefined,
-  },
-  {
-    value: `${CODEX_PREFIX}gpt-5.6-sol`,
-    title: 'GPT-5.6 Sol',
-    description: 'Reliable agentic workhorse for everyday tasks',
-    key: 'codex-gpt56sol',
-    model: 'gpt-5.6-sol',
-  },
-  {
-    value: `${CODEX_PREFIX}gpt-5.6-terra`,
-    title: 'GPT-5.6 Terra',
-    description: 'Balanced agentic coding model for everyday work',
-    key: 'codex-gpt56terra',
-    model: 'gpt-5.6-terra',
-  },
-  {
-    value: `${CODEX_PREFIX}gpt-5.6-luna`,
-    title: 'GPT-5.6 Luna',
-    description: 'Fast and affordable agentic coding model',
-    key: 'codex-gpt56luna',
-    model: 'gpt-5.6-luna',
-  },
-  {
-    value: `${CODEX_PREFIX}gpt-5.5`,
-    title: 'GPT-5.5',
-    description: 'Proven previous-generation model for coding and general work',
-    key: 'codex-gpt55',
-    model: 'gpt-5.5',
-  },
-  {
-    value: `${CODEX_PREFIX}gpt-5.4`,
-    title: 'GPT-5.4',
-    description: 'Strong model for everyday coding',
-    key: 'codex-gpt54',
-    model: 'gpt-5.4',
-  },
-  {
-    value: `${CODEX_PREFIX}gpt-5.4-mini`,
-    title: 'GPT-5.4 Mini',
-    description:
-      'Small, fast, and cost-efficient model for simpler coding tasks',
-    key: 'codex-gpt54mini',
-    model: 'gpt-5.4-mini',
-  },
-];
-
-/**
- * Codex submenu options, read from the Codex CLI's own model catalog so new
- * models appear the moment Codex knows about them (mirrors what
- * `getCopilotModelOptions()` does for Copilot). Falls back to the snapshot
- * above when Codex isn't installed or its cache can't be read.
- */
+// AUDITARIA_CODEX_PROVIDER: same offline list as external_agent_session.
 export function getCodexModelOptions(): ProviderSubmenuOption[] {
-  const catalog = getCodexCatalogModels();
-  if (!catalog || catalog.length === 0) return [...CODEX_FALLBACK_OPTIONS];
-
+  const catalog =
+    getCodexCatalogModels() ??
+    CODEX_MODEL_IDS.slice(1).map((slug) => ({
+      slug,
+      displayName: getCodexModelDisplayName(slug),
+      description: '',
+    }));
   return [
     {
       value: `${CODEX_PREFIX}auto`,

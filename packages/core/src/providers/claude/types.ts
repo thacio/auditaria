@@ -118,6 +118,8 @@ export interface ClaudeDriverConfig {
   disallowedTools?: string[]; // AUDITARIA_TOOL_RESTRICTION: Claude native tools to block via --disallowedTools flag
   resumeSessionId?: string;
   mcpServers?: Record<string, import('../types.js').ExternalMCPServerConfig>; // AUDITARIA_CLAUDE_PROVIDER: MCP passthrough
+  /** AUDITARIA_AGENT_SESSION: scoped Streamable HTTP bridge for this agent. */
+  toolBridgeUrl?: string;
   toolBridgePort?: number; // AUDITARIA_CLAUDE_PROVIDER: Port of the tool executor HTTP server
   toolBridgeScript?: string; // AUDITARIA_CLAUDE_PROVIDER: Path to the MCP bridge script
   toolBridgeExclude?: string[]; // AUDITARIA_AGENT_SESSION: Tools to exclude from MCP bridge

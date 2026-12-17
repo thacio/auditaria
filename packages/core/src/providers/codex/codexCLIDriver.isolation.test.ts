@@ -17,6 +17,7 @@ vi.mock('node:child_process', () => ({ spawn: vi.fn() }));
 vi.mock('node:fs', async (importOriginal) => ({
   ...(await importOriginal<typeof import('node:fs')>()),
   writeFileSync: vi.fn(),
+  readFileSync: vi.fn(() => ''),
 }));
 vi.mock('../../utils/resolveExecutable.js', () => ({
   resolveSpawnSpec: vi.fn(() => ({

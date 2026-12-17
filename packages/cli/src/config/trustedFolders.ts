@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { resolve } from 'node:path';
 import {
   type HeadlessModeOptions,
   checkPathTrust,
@@ -28,6 +29,14 @@ export type {
   LoadedTrustedFolders,
 } from '@google/gemini-cli-core';
 
+// AUDITARIA_EXPOSE_MCP: a process-local decision. Unlike --skip-trust this
+// cannot turn on trust in unrelated directories or inherited child environments.
+let sessionFolder: string | undefined;
+
+export function setSessionTrustedFolder(directory: string | undefined): void {
+  sessionFolder = directory ? resolve(directory) : undefined;
+}
+
 /** Is folder trust feature enabled per the current applied settings */
 export function isFolderTrustEnabled(settings: Settings): boolean {
   const folderTrustSetting = settings.security?.folderTrust?.enabled ?? true;
@@ -49,9 +58,16 @@ export function isWorkspaceTrusted(
   isTrusted: boolean | undefined;
   source: 'ide' | 'file' | 'env' | undefined;
 } {
-  return checkPathTrust({
+  const trust = checkPathTrust({
     path: workspaceDir,
     isFolderTrustEnabled: isFolderTrustEnabled(settings),
     isHeadless: isHeadlessMode(headlessOptions),
   });
+  if (
+    trust.isTrusted === undefined &&
+    sessionFolder === resolve(workspaceDir)
+  ) {
+    return { isTrusted: true, source: undefined };
+  }
+  return trust;
 }

@@ -11,7 +11,7 @@
 //   'headless'    — the promptless form workflow leaves use (`claude -p`
 //                   print driver, `codex exec`, Copilot ACP, `agy --print`).
 
-import type { CodexReasoningEffort, ProviderDriver } from './types.js';
+import { CODEX_REASONING_EFFORTS, type ProviderDriver } from './types.js';
 
 export type DriverFamily = 'claude' | 'codex' | 'copilot' | 'agy';
 export type DriverInteractionStyle = 'interactive' | 'headless';
@@ -23,6 +23,8 @@ export interface DriverSpec {
   model?: string;
   /** Provider-agnostic effort word; clamped per provider by the caller. */
   reasoningEffort?: string;
+  /** AUDITARIA_AGENT_SESSION: scoped Streamable HTTP bridge for this agent. */
+  toolBridgeUrl?: string;
   toolBridgePort?: number;
   toolBridgeScript?: string;
   toolBridgeExclude?: string[];
@@ -43,6 +45,7 @@ export async function createProviderDriver(
   spec: DriverSpec,
 ): Promise<ProviderDriver> {
   const bridge = {
+    toolBridgeUrl: spec.toolBridgeUrl,
     toolBridgePort: spec.toolBridgePort,
     toolBridgeScript: spec.toolBridgeScript,
     toolBridgeExclude: spec.toolBridgeExclude?.length
@@ -77,7 +80,9 @@ export async function createProviderDriver(
         model: spec.model,
         cwd: spec.cwd,
         ...bridge,
-        reasoningEffort: codexEffort(spec.reasoningEffort),
+        reasoningEffort: CODEX_REASONING_EFFORTS.find(
+          (level) => level === spec.reasoningEffort,
+        ),
         sandboxMode: spec.readOnly ? 'read-only' : 'danger-full-access',
         promptFileId: spec.promptFileId,
         codexConfigHome: spec.codexConfigHome,
@@ -106,21 +111,5 @@ export async function createProviderDriver(
     }
     default:
       throw new Error(`Unknown provider family: ${String(spec.family)}`);
-  }
-}
-
-function codexEffort(
-  effort: string | undefined,
-): CodexReasoningEffort | undefined {
-  switch (effort) {
-    case 'low':
-    case 'medium':
-    case 'high':
-    case 'xhigh':
-    case 'max':
-    case 'ultra':
-      return effort;
-    default:
-      return undefined;
   }
 }

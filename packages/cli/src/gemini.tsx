@@ -55,6 +55,7 @@ import * as fsPromises from 'node:fs/promises';
 import { start_sandbox } from './utils/sandbox.js';
 import {
   loadSettings,
+  loadEnvironment,
   SettingScope,
   getPreferredUiLanguage, // AUDITARIA_FEATURE_I18N
   type DnsResolutionOrder,
@@ -62,6 +63,8 @@ import {
 } from './config/settings.js';
 import {
   loadTrustedFolders,
+  setSessionTrustedFolder,
+  isWorkspaceTrusted,
   type TrustedFoldersError,
 } from './config/trustedFolders.js';
 import { getStartupWarnings } from './utils/startupWarnings.js';
@@ -532,6 +535,7 @@ export async function main() {
   registerCleanup(() => slashCommandConflictHandler.stop());
 
   const loadSettingsHandle = startupProfiler.start('load_settings');
+  const launchFolder = process.cwd(); // AUDITARIA_EXPOSE_MCP: before any worktree switch
   const settings = loadSettings();
   loadSettingsHandle?.end();
 
@@ -590,6 +594,16 @@ export async function main() {
   // AUDITARIA_FEATURE_END
 
   const argv = await argvPromise;
+
+  // AUDITARIA_EXPOSE_MCP: only a parsed CLI flag can grant session trust.
+  // Activate project settings before constructing Config, as the dialog does.
+  if (argv.trustFolder && !settings.isTrusted) {
+    setSessionTrustedFolder(launchFolder);
+    if (isWorkspaceTrusted(settings.merged, launchFolder).isTrusted) {
+      loadEnvironment(settings.getMergedSettingsAsIfTrusted(), launchFolder);
+      settings.setTrusted(true);
+    }
+  }
 
   const { sessionId, resumedSessionData } = await resolveSessionId(
     argv.resume,

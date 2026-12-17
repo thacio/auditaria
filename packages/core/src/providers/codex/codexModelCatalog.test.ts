@@ -198,6 +198,7 @@ describe('getCodexCatalogEfforts', () => {
       'xhigh',
       'max',
       'ultra',
+      'persistent',
     ]);
   });
 

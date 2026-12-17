@@ -1643,7 +1643,7 @@ export class Config implements McpContext, AgentLoopContext {
       const { port } = await this.toolBridgeService.start();
       coreEvents.emitFeedback(
         'info',
-        `MCP bridge listening on 127.0.0.1:${port}`,
+        `MCP bridge listening on http://127.0.0.1:${port}/mcp`,
       );
     }
     // AUDITARIA_EXPOSE_MCP_END
@@ -3486,30 +3486,21 @@ export class Config implements McpContext, AgentLoopContext {
         () => this.getProviderConfig()?.type ?? 'gemini',
         () => this.getProviderAvailability(),
         this.toolRegistry,
-        () => this.buildExternalProviderContext(),
+        (workspace) => this.buildExternalProviderContext(workspace),
       );
-      // If ProviderManager already has a ToolExecutorServer running, share it
-      if (this.providerManager) {
-        const bridgeInfo = this.providerManager.getToolBridgeInfo();
-        if (bridgeInfo) {
+      // AUDITARIA_EXPOSE_MCP: a configured provider may not have started
+      // its own bridge yet. Prefer the already running exposed listener.
+      const server = this.toolBridgeService?.getServer();
+      const script = this.toolBridgeService?.getScriptPath();
+      if (server && script) {
+        this.agentSessionManager_.setToolBridgeInfo(server, script);
+      } else {
+        const info = this.providerManager?.getToolBridgeInfo();
+        if (info)
           this.agentSessionManager_.setToolBridgeInfo(
-            bridgeInfo.server,
-            bridgeInfo.scriptPath,
+            info.server,
+            info.scriptPath,
           );
-        }
-      }
-      // AUDITARIA_EXPOSE_MCP: When the eager bridge is up but ProviderManager hasn't
-      // started one (e.g. user is on Gemini), share Config's bridge with sub-agents
-      // so they don't spin up a second listener on a different port.
-      else if (this.toolBridgeService) {
-        const sharedServer = this.toolBridgeService.getServer();
-        const sharedScript = this.toolBridgeService.getScriptPath();
-        if (sharedServer && sharedScript) {
-          this.agentSessionManager_.setToolBridgeInfo(
-            sharedServer,
-            sharedScript,
-          );
-        }
       }
     }
     return this.agentSessionManager_;
@@ -3534,17 +3525,20 @@ export class Config implements McpContext, AgentLoopContext {
     return this.getModel();
   }
 
-  buildExternalProviderContext(): string {
+  buildExternalProviderContext(workspace = this.cwd): string {
     // AUDITARIA_CLAUDE_PROVIDER:
     const sections: string[] = [];
     sections.push(getAuditContext());
-    const memory = this.getUserMemory();
+    // AUDITARIA_AGENT_SESSION: never inject host project instructions into
+    // another repository. Its provider loads the target's AGENTS.md/CLAUDE.md.
+    const memory = workspace === this.cwd ? this.getUserMemory() : undefined;
     if (memory) {
       const memoryStr =
         typeof memory === 'string' ? memory : renderUserMemory(memory);
       if (memoryStr) sections.push(memoryStr);
     }
-    const skills = this.getSkillsPromptSection();
+    const skills =
+      workspace === this.cwd ? this.getSkillsPromptSection() : undefined;
     if (skills) {
       sections.push(
         `## Auditaria Skills (External)\n\n` +

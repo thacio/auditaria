@@ -33,6 +33,7 @@ vi.mock('./mcp-bridge/toolExecutorServer.js', () => ({
     getPort() {
       return this.port;
     }
+    registerAgent = vi.fn(() => vi.fn());
     stop = vi.fn(() => {
       this.port = null;
     });
@@ -79,6 +80,40 @@ describe('AgentSessionManager bridge lifecycle', () => {
   afterEach(() => {
     manager.disposeAll();
     rmSync(cwd, { recursive: true, force: true });
+  });
+
+  it('only releases an opted-in idle process, keeps the session and cancels release on kill', async () => {
+    vi.stubEnv('AUDITARIA_AGENT_IDLE_MS', '2000');
+    vi.useFakeTimers();
+    try {
+      const releaseIdleProcess = vi.fn();
+      vi.mocked(createProviderDriver).mockResolvedValue({
+        async *sendMessage() {},
+        async interrupt() {},
+        getSessionId: () => 'resumable',
+        dispose: vi.fn(),
+        canResume: true,
+        releaseIdleProcess,
+      });
+      const { id } = await manager.createSession({ provider: 'claude-cli' });
+      const send = () =>
+        manager.sendMessage(id, 'message', new AbortController().signal);
+      await send();
+      vi.advanceTimersByTime(1500);
+      await send();
+      vi.advanceTimersByTime(1500);
+      expect(releaseIdleProcess).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(500);
+      expect(releaseIdleProcess).toHaveBeenCalledOnce();
+      expect(manager.listSessions()[0].nativeSessionId).toBe('resumable');
+      await send();
+      manager.killSession(id);
+      vi.advanceTimersByTime(3000);
+      expect(releaseIdleProcess).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+    }
   });
 
   it('coalesces cold concurrent requests and stops its owned listener once', async () => {

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { buildCodexMcpArgs } from './codexMcpConfig.js';
 import { CodexCLIDriver } from './codexCLIDriver.js';
 import { ProviderEventType } from '../types.js';
 import { EventEmitter } from 'node:events';
@@ -95,6 +96,26 @@ describe('CodexCLIDriver', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  it('overrides a saved stdio bridge without mixing transports or writing to the user config', () => {
+    mockReadFileSync.mockReturnValueOnce(
+      '[mcp_servers.auditaria-tools]\ncommand = "node"',
+    );
+    const toolBridgeUrl = 'http://127.0.0.1:19751/mcp/agent-one';
+    const args = buildCodexMcpArgs({ toolBridgeUrl });
+    expect(args).toContain('mcp_servers.auditaria-tools.enabled=false');
+    expect(args).toContain(
+      'mcp_servers.auditaria-session.url=' + toolBridgeUrl,
+    );
+    expect(mockWriteFileSync).not.toHaveBeenCalled();
+
+    mockReadFileSync.mockReturnValueOnce(
+      '[mcp_servers.auditaria-tools]\nurl = "http://127.0.0.1:19751/mcp"',
+    );
+    const http = buildCodexMcpArgs({ toolBridgeUrl });
+    expect(http).toContain('mcp_servers.auditaria-tools.url=' + toolBridgeUrl);
+    expect(http).not.toContain('mcp_servers.auditaria-tools.enabled=false');
   });
 
   it('should capture thread_id from thread.started event', async () => {
@@ -544,8 +565,6 @@ describe('CodexCLIDriver', () => {
         '--json',
         '-m',
         'gpt-5.6-terra',
-        '-c',
-        'model_reasoning_effort=xhigh',
         '-s',
         'danger-full-access',
         '--skip-git-repo-check',
@@ -584,6 +603,34 @@ describe('CodexCLIDriver', () => {
     );
   });
 
+  it('keeps explicit persistent effort on GPT-6.3 Astra for new and resumed sessions', async () => {
+    const driver = new CodexCLIDriver({
+      ...driverConfig,
+      model: 'gpt-6.3-astra',
+      reasoningEffort: 'persistent',
+    });
+    for (const resumed of [false, true]) {
+      mockSpawn.mockReturnValue(createMockProcess([]));
+      if (resumed) driver.setSessionId('existing');
+      for await (const _ of driver.sendMessage(
+        'hello',
+        new AbortController().signal,
+      )) {
+        // drain
+      }
+      expect(mockSpawn).toHaveBeenLastCalledWith(
+        'codex',
+        expect.arrayContaining([
+          '-m',
+          'gpt-6.3-astra',
+          '-c',
+          'model_reasoning_effort=persistent',
+        ]),
+        expect.anything(),
+      );
+    }
+  });
+
   it('should use resume args when thread_id is captured', async () => {
     const threadMsg = JSON.stringify({
       type: 'thread.started',
@@ -620,8 +667,6 @@ describe('CodexCLIDriver', () => {
         '--skip-git-repo-check',
         '-m',
         'gpt-5.6-terra',
-        '-c',
-        'model_reasoning_effort=xhigh',
         'thread-xyz',
       ],
       expect.objectContaining({ cwd: '/tmp/test' }),

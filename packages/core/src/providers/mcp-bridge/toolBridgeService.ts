@@ -57,7 +57,7 @@ export class ToolBridgeService {
     }
     this.scriptPath = scriptPath;
 
-    const server = new ToolExecutorServer(this.registry);
+    const server = new ToolExecutorServer(this.registry, true);
     this.port = await server.start(this.explicitPort);
     this.server = server;
     return { port: this.port, scriptPath: this.scriptPath };

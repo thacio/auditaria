@@ -75,6 +75,8 @@ software** intactas.
   - **[GitHub Copilot](https://docs.github.com/en/copilot/how-tos/copilot-cli/use-copilot-cli)**:
     Use modelos do Copilot (Claude, Gemini, GPT e mais) com sua assinatura do
     GitHub Copilot
+- **[Sessões de agentes externos via MCP](docs/external-agent-sessions.md)**
+  permite escolher a pasta do projeto, o modelo e o esforço por sessão.
 - **🎯 Gerenciamento de Contexto**: Ferramentas integradas para inspecionar,
   esquecer e restaurar conteúdo da conversa para otimizar uso de tokens
   - `context_inspect` - Inspecionar histórico e estatísticas de tokens
@@ -497,6 +499,8 @@ all original software engineering capabilities** intact.
   - **[GitHub Copilot](https://docs.github.com/en/copilot/how-tos/copilot-cli/use-copilot-cli)**:
     Use Copilot models (Claude, Gemini, GPT, and more) with your GitHub Copilot
     subscription
+- **[External agent sessions over MCP](docs/external-agent-sessions.md)** let
+  you choose a workspace, model, and effort for each session.
 - **🎯 Context Management**: Built-in tools to inspect, forget, and restore
   conversation content to optimize token usage
   - `context_inspect` - Inspect history and token statistics

@@ -18,6 +18,7 @@ import {
   TrustLevel,
   isWorkspaceTrusted,
   resetTrustedFoldersForTesting,
+  setSessionTrustedFolder,
 } from './trustedFolders.js';
 import { loadEnvironment, type Settings } from './settings.js';
 import { createMockSettings } from '../test-utils/settings.js';
@@ -62,6 +63,7 @@ describe('Trusted Folders', () => {
   });
 
   afterEach(() => {
+    setSessionTrustedFolder(undefined);
     // Clean up the temporary directory
     fs.rmSync(tempDir, { recursive: true, force: true });
     vi.unstubAllEnvs();
@@ -265,6 +267,27 @@ describe('Trusted Folders', () => {
         },
       },
     };
+
+    it('scopes --trust-folder to a single launch directory without inherited or saved trust', () => {
+      setSessionTrustedFolder(tempDir);
+      expect(isWorkspaceTrusted(mockSettings, tempDir).isTrusted).toBe(true);
+      expect(
+        isWorkspaceTrusted(mockSettings, path.join(tempDir, 'child')).isTrusted,
+      ).toBeUndefined();
+      expect(process.env['GEMINI_CLI_TRUST_WORKSPACE']).toBeUndefined();
+      expect(fs.existsSync(trustedFoldersPath)).toBe(false);
+      vi.stubEnv('GEMINI_RESTRICTED_MODE', 'true');
+      expect(isWorkspaceTrusted(mockSettings, tempDir).isTrusted).toBe(false);
+    });
+
+    it('keeps a saved distrust decision when --trust-folder is set', () => {
+      fs.writeFileSync(
+        trustedFoldersPath,
+        JSON.stringify({ [tempDir]: TrustLevel.DO_NOT_TRUST }),
+      );
+      setSessionTrustedFolder(tempDir);
+      expect(isWorkspaceTrusted(mockSettings, tempDir).isTrusted).toBe(false);
+    });
 
     it('should return true for a directly trusted folder', () => {
       const config = { '/projectA': TrustLevel.TRUST_FOLDER };

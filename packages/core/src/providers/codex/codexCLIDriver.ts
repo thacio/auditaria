@@ -147,7 +147,17 @@ export class CodexCLIDriver implements ProviderDriver {
     let proc = spawnWithoutShell('codex', directArgs, spawnOptions);
     if (!proc) {
       // Shell fallback uses the file because shells can strip TOML quotes.
-      this.injectMcpConfig();
+      if (this.config.toolBridgeUrl) {
+        // Never write a session-scoped bridge into the shared config.
+        args.push(
+          ...buildCodexMcpArgs({
+            toolBridgeUrl: this.config.toolBridgeUrl,
+            codexConfigHome: this.config.codexConfigHome,
+          }),
+        );
+      } else {
+        this.injectMcpConfig();
+      }
       proc = spawn('codex', args, {
         ...spawnOptions,
         shell: getShellOption(),
@@ -231,12 +241,13 @@ export class CodexCLIDriver implements ProviderDriver {
 
   private buildArgs(): string[] {
     const args: string[] = [];
-    // AUDITARIA_CODEX_PROVIDER: Always resolve reasoning effort to prevent global config.toml
-    // from applying an unsupported value for the target model (e.g., xhigh for gpt-5.4-mini).
-    const effectiveReasoningEffort = clampCodexReasoningEffortForModel(
-      this.config.model,
-      this.config.reasoningEffort ?? 'xhigh',
-    );
+    // AUDITARIA_AGENT_SESSION: an omitted effort inherits the CLI's own settings.
+    const effectiveReasoningEffort = this.config.reasoningEffort
+      ? clampCodexReasoningEffortForModel(
+          this.config.model,
+          this.config.reasoningEffort,
+        )
+      : undefined;
 
     if (this.threadId) {
       // Resume: `codex exec [OPTIONS] resume [OPTIONS] <SESSION_ID>`

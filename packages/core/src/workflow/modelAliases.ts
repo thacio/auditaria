@@ -11,7 +11,10 @@
 // are handed to the provider unchanged (a bad id then fails that one agent).
 
 import type { WorkflowProviderFamily } from './types.js';
-import { getCodexModelIds } from '../providers/types.js';
+import {
+  CODEX_REASONING_EFFORTS,
+  getCodexModelIds,
+} from '../providers/types.js';
 import { getProviderModelIds } from '../providers/providerModelIds.js';
 
 export type ModelTier = 'small' | 'medium' | 'large';
@@ -148,7 +151,7 @@ export function clampEffort(
           ? 'max'
           : undefined;
     case 'codex':
-      return ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(e)
+      return CODEX_REASONING_EFFORTS.some((level) => level === e)
         ? e
         : undefined;
     case 'copilot':

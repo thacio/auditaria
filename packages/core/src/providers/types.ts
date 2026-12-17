@@ -4,10 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-// AUDITARIA_CODEX_PROVIDER: dynamic model catalog (reads the Codex CLI's own
-// models_cache.json). Imported for its runtime value; codexModelCatalog.ts
-// imports back from here TYPE-ONLY, so there is no ESM cycle.
+// AUDITARIA_CODEX_PROVIDER: shared model and effort catalog.
 import {
+  CODEX_REASONING_EFFORTS,
+  type CodexReasoningEffort,
   getCodexCatalogEfforts,
   getCodexCatalogModelIds,
 } from './codex/codexModelCatalog.js';
@@ -289,6 +289,8 @@ export interface ProviderDriver {
   getSessionId(): string | undefined;
   resetSession?(): void; // AUDITARIA_CLAUDE_PROVIDER: Clear session so next call is "first call" (used by context_forget)
   dispose(): void;
+  /** AUDITARIA_AGENT_SESSION: release a resumable, idle external process. */
+  releaseIdleProcess?(): void;
 
   // AUDITARIA_SESSION_MANAGEMENT_START: Session resume support for multi-context providers
   /** Set native session ID so next sendMessage resumes that session */
@@ -317,37 +319,27 @@ export interface ProviderDriver {
   // AUDITARIA_CLAUDE_PROVIDER_END
 }
 
-// AUDITARIA_CODEX_PROVIDER: Supported Codex reasoning effort values for model
-// thinking intensity, ordered lowest → highest (the clamping logic below relies
-// on that order). `max` and `ultra` arrived with the GPT-5.6 family; `ultra` is
-// "maximum reasoning with automatic task delegation".
-export const CODEX_REASONING_EFFORTS = [
-  'low',
-  'medium',
-  'high',
-  'xhigh',
-  'max',
-  'ultra',
-] as const;
+export { CODEX_REASONING_EFFORTS, type CodexReasoningEffort };
 
-export type CodexReasoningEffort = (typeof CODEX_REASONING_EFFORTS)[number];
-
-// AUDITARIA_CODEX_PROVIDER: Per-model reasoning support in Codex CLI.
-// Mirrors `supported_reasoning_levels` in the CLI's own `~/.codex/models_cache.json`.
-const CODEX_EFFORTS_THROUGH_XHIGH = [
-  'low',
-  'medium',
-  'high',
-  'xhigh',
-] as const satisfies readonly CodexReasoningEffort[];
+const CODEX_EFFORTS_THROUGH_XHIGH = CODEX_REASONING_EFFORTS.slice(0, 4);
+const CODEX_EFFORTS_THROUGH_MAX = CODEX_REASONING_EFFORTS.slice(0, 5);
+const CODEX_EFFORTS_THROUGH_ULTRA = CODEX_REASONING_EFFORTS.slice(0, 6);
 
 export const CODEX_SUPPORTED_REASONING_EFFORTS_BY_MODEL: Readonly<
   Partial<Record<string, readonly CodexReasoningEffort[]>>
 > = {
-  'gpt-5.6-sol': CODEX_REASONING_EFFORTS,
-  'gpt-5.6-terra': CODEX_REASONING_EFFORTS,
-  // Luna tops out at `max` (no `ultra` delegation tier).
-  'gpt-5.6-luna': ['low', 'medium', 'high', 'xhigh', 'max'] as const,
+  'gpt-6.3-astra': CODEX_REASONING_EFFORTS,
+  'gpt-6.2-astra': CODEX_EFFORTS_THROUGH_ULTRA,
+  'gpt-6.2-sol': CODEX_EFFORTS_THROUGH_ULTRA,
+  'gpt-6.1-terra': CODEX_EFFORTS_THROUGH_ULTRA,
+  'gpt-6.1-sol': CODEX_EFFORTS_THROUGH_ULTRA,
+  'gpt-6-astra': CODEX_EFFORTS_THROUGH_ULTRA,
+  'gpt-6-sol': CODEX_EFFORTS_THROUGH_ULTRA,
+  'gpt-6-luna': CODEX_EFFORTS_THROUGH_MAX,
+  'gpt-5.6-luna': CODEX_EFFORTS_THROUGH_MAX,
+  // Older saved selections may still be in use.
+  'gpt-5.6-sol': CODEX_EFFORTS_THROUGH_ULTRA,
+  'gpt-5.6-terra': CODEX_EFFORTS_THROUGH_ULTRA,
   'gpt-5.5': CODEX_EFFORTS_THROUGH_XHIGH,
   'gpt-5.4': CODEX_EFFORTS_THROUGH_XHIGH,
   'gpt-5.4-mini': CODEX_EFFORTS_THROUGH_XHIGH,
@@ -378,12 +370,7 @@ export function getSupportedCodexReasoningEfforts(
 // the highest supported reasoning effort with workflow orchestration.
 export const PROVIDER_REASONING_EFFORTS = [
   'none',
-  'low',
-  'medium',
-  'high',
-  'xhigh',
-  'max',
-  'ultra',
+  ...CODEX_REASONING_EFFORTS,
 ] as const;
 export type ProviderReasoningEffort =
   (typeof PROVIDER_REASONING_EFFORTS)[number];
@@ -486,6 +473,10 @@ const CODEX_EFFORT_DISPLAY: Partial<
     label: 'ultra',
     description: 'Maximum reasoning with automatic task delegation',
   },
+  persistent: {
+    label: 'persistent',
+    description: 'Keep working on long-running tasks',
+  },
 };
 
 const COPILOT_EFFORT_DISPLAY: Partial<
@@ -574,14 +565,14 @@ export function clampReasoningEffortForProvider(
   if (supported.includes(effort)) return effort;
 
   const requested = PROVIDER_REASONING_EFFORTS.indexOf(effort);
-  const indices = supported.map((value) =>
-    PROVIDER_REASONING_EFFORTS.indexOf(value),
+  // Catalogs may omit intermediate levels. Pick an actual supported value.
+  return (
+    [...supported]
+      .reverse()
+      .find(
+        (value) => PROVIDER_REASONING_EFFORTS.indexOf(value) <= requested,
+      ) ?? supported[0]
   );
-  const clamped = Math.max(
-    Math.min(...indices),
-    Math.min(Math.max(...indices), requested),
-  );
-  return PROVIDER_REASONING_EFFORTS[clamped];
 }
 // AUDITARIA_PROVIDER_EFFORT_END
 
@@ -638,12 +629,15 @@ export type ClaudeModelId = (typeof CLAUDE_MODEL_IDS)[number];
 // models in the Codex CLI's own `~/.codex/models_cache.json`.
 export const CODEX_MODEL_IDS = [
   'auto',
-  'gpt-5.6-sol',
-  'gpt-5.6-terra',
+  'gpt-6.3-astra',
+  'gpt-6.2-astra',
+  'gpt-6.2-sol',
+  'gpt-6.1-terra',
+  'gpt-6.1-sol',
+  'gpt-6-astra',
+  'gpt-6-sol',
+  'gpt-6-luna',
   'gpt-5.6-luna',
-  'gpt-5.5',
-  'gpt-5.4',
-  'gpt-5.4-mini',
 ] as const;
 export type CodexModelId = (typeof CODEX_MODEL_IDS)[number];
 

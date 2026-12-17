@@ -22,7 +22,7 @@
  * The PTY is mirrored live to the web client through `providerPtyMirror`.
  */
 
-import { writeFileSync, unlinkSync, mkdirSync } from 'node:fs';
+import { writeFileSync, unlinkSync, mkdirSync, statSync } from 'node:fs';
 import { execSync } from 'node:child_process';
 import { join } from 'node:path';
 import { tmpdir, homedir } from 'node:os';
@@ -262,6 +262,27 @@ export class ClaudeCLIDriver
       kind: 'info',
       text: 'Claude Code restarted — the next message starts it again.',
     } satisfies ProviderNotice);
+  }
+
+  // AUDITARIA_AGENT_SESSION: opt-in idle release. A transcript is essential:
+  // the PTY can also deliver replies without persisting them on disk.
+  releaseIdleProcess(): void {
+    if (
+      !this.activePty ||
+      !this.hadAcceptedTurn ||
+      this.isTurnActive() ||
+      this.observer.hasPendingPrompts() ||
+      this.ptyShowsDialog()
+    )
+      return;
+    const transcript = this.computeTranscriptPath();
+    try {
+      if (!transcript || !statSync(transcript).size) return;
+    } catch {
+      return;
+    }
+    this.killPty();
+    this.recentPtyOutput = '';
   }
 
   getStatus(): ProviderDriverStatus {
@@ -967,7 +988,12 @@ export class ClaudeCLIDriver
       }
     }
 
-    if (this.config.toolBridgePort && this.config.toolBridgeScript) {
+    if (this.config.toolBridgeUrl) {
+      claudeMcpServers['auditaria-tools'] = {
+        type: 'http',
+        url: this.config.toolBridgeUrl,
+      };
+    } else if (this.config.toolBridgePort && this.config.toolBridgeScript) {
       const bridgeArgs = [
         this.config.toolBridgeScript,
         '--port',
@@ -1322,8 +1348,7 @@ export class ClaudeCLIDriver
     if (!sessionId) return undefined;
     const encoded = encodeProjectPath(this.config.cwd);
     return join(
-      homedir(),
-      '.claude',
+      process.env['CLAUDE_CONFIG_DIR'] || join(homedir(), '.claude'),
       'projects',
       encoded,
       `${sessionId}.jsonl`,

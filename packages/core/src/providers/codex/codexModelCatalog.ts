@@ -16,15 +16,22 @@
 //
 // Everything here is best-effort. A missing, unreadable, or unrecognisable
 // file returns `undefined` so callers keep their static fallback.
-//
-// NOTE: the effort union is imported TYPE-ONLY. `../types.ts` imports this
-// module at runtime, so a value import would close an ESM cycle.
 
 import { readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
-import type { CodexReasoningEffort } from '../types.js';
+// AUDITARIA_CODEX_PROVIDER: shared by the cache parser, menu and drivers.
+export const CODEX_REASONING_EFFORTS = [
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+  'ultra',
+  'persistent',
+] as const;
+export type CodexReasoningEffort = (typeof CODEX_REASONING_EFFORTS)[number];
 
 /** One user-selectable model, as Codex itself describes it. */
 export interface CodexCatalogModel {
@@ -37,17 +44,6 @@ export interface CodexCatalogModel {
   /** Supported reasoning tiers, ascending (clamping relies on that order). */
   efforts: readonly CodexReasoningEffort[];
 }
-
-// Ascending effort scale. `satisfies` ties it to the union in ../types.ts, so
-// this fails to compile if that scale ever changes without updating this one.
-const EFFORT_ORDER = [
-  'low',
-  'medium',
-  'high',
-  'xhigh',
-  'max',
-  'ultra',
-] as const satisfies readonly CodexReasoningEffort[];
 
 /** Re-stat the cache file at most this often (menus call in render loops). */
 const STAT_THROTTLE_MS = 5_000;
@@ -92,17 +88,17 @@ function prettifySlug(slug: string): string {
 
 /** Ascending, de-duplicated efforts from one `supported_reasoning_levels`. */
 function parseEfforts(raw: unknown): readonly CodexReasoningEffort[] {
-  if (!Array.isArray(raw)) return EFFORT_ORDER;
+  if (!Array.isArray(raw)) return CODEX_REASONING_EFFORTS;
   const found = new Set<string>();
   for (const level of raw) {
     if (!isRecord(level)) continue;
     const effort = level['effort'];
     if (typeof effort === 'string') found.add(effort);
   }
-  const efforts = EFFORT_ORDER.filter((effort) => found.has(effort));
+  const efforts = CODEX_REASONING_EFFORTS.filter((effort) => found.has(effort));
   // A model whose levels we recognise none of is more likely a schema change
   // than a model with no reasoning control — fall back to the full scale.
-  return efforts.length > 0 ? efforts : EFFORT_ORDER;
+  return efforts.length > 0 ? efforts : CODEX_REASONING_EFFORTS;
 }
 
 /** Parse the `models` array, keeping only what Codex shows in its own picker. */

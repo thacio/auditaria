@@ -11,7 +11,7 @@
 
 import { promises as fs } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 export type DiscoverableProvider = 'claude' | 'codex';
 
@@ -267,13 +267,19 @@ async function discoverCodexSessions(
   if (candidates.length === 0) return [];
 
   const previews: SessionPreview[] = [];
-  const normalizedCwd = currentCwd.toLowerCase();
+  const projectPath = (cwd: string) => {
+    const path = resolve(cwd).replace(/^\\\\\?\\/, '');
+    return process.platform === 'win32' ? path.toLowerCase() : path;
+  };
+  const normalizedCwd = projectPath(currentCwd);
   for (const filePath of candidates) {
     const preview = await readCodexPreview(filePath);
     if (!preview) continue;
-    if (!opts.allProjects && preview.cwd) {
-      if (preview.cwd.toLowerCase() !== normalizedCwd) continue;
-    }
+    if (
+      !opts.allProjects &&
+      (!preview.cwd || projectPath(preview.cwd) !== normalizedCwd)
+    )
+      continue;
     previews.push(preview);
   }
   return previews;
@@ -361,25 +367,27 @@ async function readCodexPreview(
     try {
       const meta = parseJsonAs<CodexSessionMeta>(head.slice(0, firstLineEnd));
       const payload = meta.payload ?? meta; // older format had fields at top-level
-      threadId = payload.id;
+      threadId = payload.id ?? payload.session_id;
       cwd = payload.cwd;
       timestamp = payload.timestamp ?? meta.timestamp;
       // git only exists on the new (payload-wrapped) format.
       gitBranch = meta.payload?.git?.branch;
-      if (timestamp) {
-        const parsed = Date.parse(timestamp);
-        if (!Number.isNaN(parsed)) createdAt = parsed;
-      }
     } catch {
       /* ignore */
     }
   }
 
-  if (!threadId) {
-    // Fallback: parse the filename — rollout-<ts>-<uuid>.jsonl
-    const m = filePath.match(/rollout-[^/\\]+-([0-9a-f-]+)\.jsonl$/i);
-    threadId = m?.[1];
+  // Large instruction blocks can push the first newline beyond the head
+  // window. Read the early metadata and the entire UUID suffix in that case.
+  if (firstLineEnd < 0) {
+    cwd ??= extractJsonString(head, 'cwd');
+    timestamp ??= extractJsonString(head, 'timestamp');
   }
+  if (timestamp) {
+    const parsed = Date.parse(timestamp);
+    if (!Number.isNaN(parsed)) createdAt = parsed;
+  }
+  threadId ??= filePath.match(/-([0-9a-f-]{36})\.jsonl$/i)?.[1];
   if (!threadId || !isUuid(threadId)) return null;
 
   const firstPrompt = extractFirstUserPromptFromCodex(head);
@@ -410,12 +418,14 @@ function extractLastUserPromptFromCodex(tail: string): string | undefined {
 interface CodexSessionMeta {
   payload?: {
     id?: string;
+    session_id?: string;
     cwd?: string;
     timestamp?: string;
     git?: { branch?: string };
   };
   // Older format inlined the fields at the top level.
   id?: string;
+  session_id?: string;
   cwd?: string;
   timestamp?: string;
 }
@@ -517,7 +527,7 @@ function applyQueryFilter(
   if (!query) return items;
   const needle = query.toLowerCase();
   return items.filter((p) => {
-    const hay = [p.title, p.firstPrompt, p.lastPrompt]
+    const hay = [p.nativeSessionId, p.title, p.firstPrompt, p.lastPrompt]
       .filter(Boolean)
       .join(' ')
       .toLowerCase();

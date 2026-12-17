@@ -9,6 +9,7 @@ import {
   type IncomingMessage,
   type ServerResponse,
 } from 'http';
+import { bridgeContext, type AgentBridgeScope } from './agentBridgeContext.js';
 import type { ToolRegistry } from '../../tools/tool-registry.js';
 import type { AnyDeclarativeTool } from '../../tools/tools.js';
 import { partToString } from '../../utils/partUtils.js';
@@ -73,7 +74,20 @@ export class ToolExecutorServer {
   // AUDITARIA_CLAUDE_PROVIDER: registered drivers awaiting hook callbacks
   private hookDrivers = new Map<string, HookEventHandler>();
 
-  constructor(private readonly registry: ToolRegistry) {}
+  // AUDITARIA_AGENT_SESSION: only issued scope ids can select a project.
+  private readonly scopes = new Map<string, AgentBridgeScope>();
+
+  constructor(
+    private readonly registry: ToolRegistry,
+    private readonly exposeMcp = false,
+  ) {}
+
+  registerAgent(id: string, scope: AgentBridgeScope): () => void {
+    this.scopes.set(id, scope);
+    return () => {
+      this.scopes.delete(id);
+    };
+  }
 
   // AUDITARIA_CLAUDE_PROVIDER_START: Driver registration for /hook routing
   registerHookDriver(driverUuid: string, handler: HookEventHandler): void {
@@ -139,6 +153,8 @@ export class ToolExecutorServer {
   }
 
   stop(): void {
+    this.scopes.clear();
+    this.lastReturnDisplays.clear();
     if (this.server) {
       this.server.close();
       this.server = null;
@@ -146,19 +162,24 @@ export class ToolExecutorServer {
     }
   }
 
-  getBridgeableTools(): BridgeableToolSchema[] {
-    return this.registry
-      .getAllTools()
-      .filter(
-        (tool) =>
-          (tool.constructor as unknown as Record<string, unknown>)
-            .Bridgeable === true,
-      )
-      .map((tool) => ({
-        name: tool.schema.name ?? tool.name,
-        description: tool.schema.description ?? '',
-        inputSchema: tool.schema.parametersJsonSchema,
-      }));
+  getBridgeableTools(scope?: AgentBridgeScope): BridgeableToolSchema[] {
+    return bridgeContext.run({ project: scope?.project }, () =>
+      this.registry
+        .getAllTools()
+        .filter(
+          (tool) =>
+            (tool.constructor as unknown as Record<string, unknown>)
+              .Bridgeable === true && !scope?.excluded.has(tool.name),
+        )
+        .map((tool) => {
+          const schema = tool.schema;
+          return {
+            name: schema.name ?? tool.name,
+            description: schema.description ?? '',
+            inputSchema: schema.parametersJsonSchema,
+          };
+        }),
+    );
   }
 
   // AUDITARIA: Get display metadata for a bridgeable tool (displayName, description, isOutputMarkdown).
@@ -219,7 +240,26 @@ export class ToolExecutorServer {
   }
 
   private handleRequest(req: IncomingMessage, res: ServerResponse): void {
-    if (req.method === 'GET' && req.url?.split('?')[0] === '/tools') {
+    if (req.url === '/mcp' || req.url?.startsWith('/mcp/')) {
+      const scope = this.scopes.get(req.url.slice('/mcp/'.length));
+      if (!scope && !(this.exposeMcp && req.url === '/mcp')) {
+        res.writeHead(404).end();
+        return;
+      }
+      void import('./httpMcp.js')
+        .then(({ serveMcp }) =>
+          serveMcp(
+            req,
+            res,
+            () => this.listTools(undefined, scope),
+            (request) => this.dispatch(request, scope),
+          ),
+        )
+        .catch(() => {
+          if (!res.headersSent) res.writeHead(500);
+          res.end();
+        });
+    } else if (req.method === 'GET' && req.url?.split('?')[0] === '/tools') {
       this.handleListTools(res, readCallId(req.url)); // AUDITARIA_WORKFLOW
     } else if (req.method === 'POST' && req.url === '/execute') {
       this.handleExecuteTool(req, res);
@@ -281,14 +321,26 @@ export class ToolExecutorServer {
   }
   // AUDITARIA_CLAUDE_PROVIDER_END
 
-  private handleListTools(res: ServerResponse, callId?: string): void {
+  private listTools(
+    callId?: string,
+    scope?: AgentBridgeScope,
+  ): BridgeableToolSchema[] {
     // AUDITARIA_WORKFLOW: StructuredOutput is served only to a bridge that
     // names a workflow call with a registered schema — with THAT schema.
     const schema = callId ? structuredOutputSchemaFor(callId) : undefined;
-    const tools = this.getBridgeableTools().flatMap((t) => {
+    return this.getBridgeableTools(scope).flatMap((t) => {
       if (t.name !== STRUCTURED_OUTPUT_TOOL_NAME) return [t];
       return schema ? [{ ...t, inputSchema: bridgeSchemaFor(schema) }] : [];
     });
+  }
+
+  private handleListTools(res: ServerResponse, callId?: string): void {
+    const scope = callId ? this.scopes.get(callId) : undefined;
+    if (callId?.startsWith('agent-') && !scope) {
+      res.writeHead(404).end();
+      return;
+    }
+    const tools = this.listTools(callId, scope);
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(tools));
   }
@@ -301,32 +353,18 @@ export class ToolExecutorServer {
       const body = await this.readBody(req);
       const request: ToolExecuteRequest = JSON.parse(body);
 
-      const tool = this.registry
-        .getAllTools()
-        .find(
-          (t) =>
-            t.name === request.tool &&
-            (t.constructor as unknown as Record<string, unknown>).Bridgeable ===
-              true,
-        );
-
-      if (!tool) {
-        const response: ToolExecuteResponse = {
-          content: `Tool '${request.tool}' not found or not bridgeable`,
-          isError: true,
-        };
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(response));
+      const scope = request.callId
+        ? this.scopes.get(request.callId)
+        : undefined;
+      // Never let a stale stdio bridge fall back to the host project.
+      if (request.callId?.startsWith('agent-') && !scope) {
+        res.writeHead(404).end();
         return;
       }
-
-      // AUDITARIA_WORKFLOW: hand the bridge's call id to StructuredOutput
-      const params =
-        request.callId && tool.name === STRUCTURED_OUTPUT_TOOL_NAME
-          ? { ...request.params, [CALL_ID_PARAM]: request.callId }
-          : request.params;
-      const result = await this.executeTool(tool, params);
-      res.writeHead(200, { 'Content-Type': 'application/json' });
+      const result = await this.dispatch(request, scope);
+      res.writeHead(result.status ?? 200, {
+        'Content-Type': 'application/json',
+      });
       res.end(JSON.stringify(result));
     } catch (e: unknown) {
       const response: ToolExecuteResponse = {
@@ -336,6 +374,39 @@ export class ToolExecutorServer {
       res.writeHead(500, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(response));
     }
+  }
+
+  private async dispatch(
+    request: ToolExecuteRequest,
+    scope?: AgentBridgeScope,
+  ): Promise<ToolExecuteResponse & { status?: number }> {
+    const tool = this.registry
+      .getAllTools()
+      .find(
+        (t) =>
+          t.name === request.tool &&
+          (t.constructor as unknown as Record<string, unknown>).Bridgeable ===
+            true,
+      );
+    if (
+      !tool ||
+      scope?.excluded.has(tool.name) ||
+      (tool.name === STRUCTURED_OUTPUT_TOOL_NAME && !request.callId)
+    ) {
+      return {
+        status: 404,
+        content: "Tool '" + request.tool + "' not found or not bridgeable",
+        isError: true,
+      };
+    }
+    const params =
+      request.callId && tool.name === STRUCTURED_OUTPUT_TOOL_NAME
+        ? { ...request.params, [CALL_ID_PARAM]: request.callId }
+        : request.params;
+    return bridgeContext.run(
+      { project: scope?.project, caller: scope?.caller() ?? request.caller },
+      () => this.executeTool(tool, params),
+    );
   }
 
   private async executeTool(
@@ -406,8 +477,9 @@ export class ToolExecutorServer {
   private readBody(req: IncomingMessage): Promise<string> {
     return new Promise((resolve, reject) => {
       let data = '';
-      req.on('data', (chunk: Buffer) => {
-        data += chunk.toString();
+      req.setEncoding('utf8');
+      req.on('data', (chunk: string) => {
+        data += chunk;
       });
       req.on('end', () => resolve(data));
       req.on('error', reject);

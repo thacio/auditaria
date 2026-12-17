@@ -10,7 +10,10 @@ import * as fsp from 'node:fs/promises';
 import path from 'node:path';
 import type { MessageBus } from '../confirmation-bus/message-bus.js';
 import type { Config } from '../config/config.js';
-import type { ArtifactService } from '../artifacts/artifactService.js';
+// AUDITARIA_AGENT_SESSION: scoped artifact storage for external projects.
+import { bridgeContext } from '../providers/mcp-bridge/agentBridgeContext.js';
+import { resolveConfigDirPath } from '../utils/paths.js';
+import { ArtifactService } from '../artifacts/artifactService.js';
 import {
   ArtifactStoreError,
   UNSERVED_CAPABILITIES,
@@ -382,11 +385,6 @@ export class ArtifactTool extends BaseDeclarativeTool<
     );
   }
 
-  /** The per-process service (created on first use, kept on the Config). */
-  private get service(): ArtifactService {
-    return this.config.getArtifactService();
-  }
-
   protected override validateToolParamValues(
     params: ArtifactToolParams,
   ): string | null {
@@ -463,10 +461,33 @@ export class ArtifactTool extends BaseDeclarativeTool<
     toolName?: string,
     displayName?: string,
   ): ToolInvocation<ArtifactToolParams, ToolResult> {
+    const project = bridgeContext.getStore()?.project;
+    const host = this.config.getArtifactService();
+    // A different project's store is headless. Never publish into the host's
+    // store or generate viewer links that point to the wrong project.
+    const service = project
+      ? (project.artifacts ??= new ArtifactService(
+          resolveConfigDirPath(project.cwd),
+          host.globalConfigDir,
+        ))
+      : host;
+    if (project) {
+      const absolute = (file: string) => path.resolve(project.cwd, file);
+      params = {
+        ...params,
+        file_path: params.file_path ? absolute(params.file_path) : undefined,
+        assets: params.assets?.map(absolute),
+        out_dir: params.out_dir
+          ? absolute(params.out_dir)
+          : params.action === 'read_asset'
+            ? project.cwd
+            : undefined,
+      };
+    }
     return new ArtifactInvocation(
       params,
       this.config,
-      this.service,
+      service,
       messageBus ?? this.messageBus,
       toolName ?? this.name,
       displayName ?? this.displayName,
@@ -1225,7 +1246,15 @@ class ArtifactInvocation extends BaseToolInvocation<
     }
     let parsed: unknown;
     try {
-      parsed = JSON.parse(await fsp.readFile(path.resolve(filePath), 'utf-8'));
+      parsed = JSON.parse(
+        await fsp.readFile(
+          path.resolve(
+            bridgeContext.getStore()?.project?.cwd ?? process.cwd(),
+            filePath,
+          ),
+          'utf-8',
+        ),
+      );
     } catch (error) {
       return `Could not read ${filePath} as JSON: ${error instanceof Error ? error.message : String(error)}`;
     }

@@ -126,6 +126,8 @@ export interface CodexDriverConfig {
   model?: string;
   cwd: string;
   mcpServers?: Record<string, ExternalMCPServerConfig>;
+  /** AUDITARIA_AGENT_SESSION: scoped Streamable HTTP bridge for this agent. */
+  toolBridgeUrl?: string;
   toolBridgePort?: number;
   toolBridgeScript?: string;
   toolBridgeExclude?: string[]; // AUDITARIA_AGENT_SESSION: Tools to exclude from MCP bridge
