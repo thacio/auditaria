@@ -39,7 +39,11 @@ vi.mock('./HiveStore.js', () => ({
   readJsonFile: () => undefined,
   writeJsonFile: vi.fn(),
 }));
-vi.mock('./hiveShim.js', () => ({ discoverLocalHive: state.discover }));
+vi.mock('./hiveShim.js', () => ({
+  discoverLocalHive: state.discover,
+  formatDiscovery: () => '',
+  peekJsonlPending: () => ({ count: 0 }),
+}));
 vi.mock('./HiveService.js', async () => {
   const { parseInvite } = await import('./hivePolicy.js');
   return {
@@ -55,7 +59,11 @@ vi.mock('./HiveService.js', async () => {
       state.active = service;
     },
     HiveService: class {
-      constructor(_config: Config, options: unknown) {
+      constructor(
+        _config: Config,
+        options: { candidate: Record<string, unknown> },
+      ) {
+        state.saved = options.candidate;
         state.joined(options);
       }
       start() {}

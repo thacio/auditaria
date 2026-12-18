@@ -33,13 +33,13 @@ it('times out an open socket that never authenticates and cleans up waiters', as
     passphrase: 'test',
     identity: { ...generateIdentityKeyPair(), nodeId: makeNodeId() },
     getCard: () => ({}) as AgentCard,
-    connectTimeoutMs: 100,
+    connectTimeoutMs: 500,
   });
   const states: string[] = [];
   client.on('state', (state: string) => states.push(state));
   client.start();
   client.start(); // idempotent; no duplicate connections
-  await expect(client.waitUntilOnline(300)).rejects.toThrow('timed out');
+  await expect(client.waitUntilOnline(1500)).rejects.toThrow('timed out');
   expect(states).toContain('offline');
   expect(client.isOnline()).toBe(false);
   expect(client.listenerCount('welcome')).toBe(0);

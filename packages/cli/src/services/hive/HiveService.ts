@@ -63,7 +63,6 @@ import {
   type PeerStatus,
   type RosterEntry,
   type SendResult,
-  type SendState,
   type TrustLevel,
 } from './types.js';
 import {
@@ -87,12 +86,16 @@ import {
   readJsonFile,
   writeJsonFile,
 } from './HiveStore.js';
-import { HiveWireClient, type HiveClientState } from './HiveWireClient.js';
+import { rememberHiveAddress, reconnectUrls } from './hiveShim.js';
+import { HiveOutbox } from './hiveOutbox.js';
 import {
-  isToolGatedForConsult,
-  hubInfoFallbackUrls,
-  buildHiveFetchNotice,
-} from './hivePolicy.js';
+  label,
+  matchesPeer,
+  resolveRecipient,
+  routeInfo,
+} from './hiveDirectory.js';
+import { HiveWireClient, type HiveClientState } from './HiveWireClient.js';
+import { isToolGatedForConsult, buildHiveFetchNotice } from './hivePolicy.js';
 import {
   formatObjectOpResult,
   type HiveObjectOpParams,
@@ -247,6 +250,7 @@ export function effectivePassphrase(saved: HiveNodeConfig): string | undefined {
 // -------------------------------------------------------------------
 
 export interface HiveServiceOptions {
+  candidate?: HiveNodeConfig;
   url: string;
   passphrase: string;
   inviteToken?: string;
@@ -258,7 +262,7 @@ interface ReplyWaiter {
   thread: string;
   /** nodeId of the peer we sent to; undefined for a broadcast wait. */
   expectedFrom: string | undefined;
-  resolve: (env: HiveEnvelope) => void;
+  resolve: (env: HiveEnvelope | undefined) => void;
   timer: NodeJS.Timeout;
 }
 
@@ -267,9 +271,7 @@ export class HiveService implements HiveTransport {
   private inbox = new JsonlQueueStore<InboxEntry>(
     path.join(hiveDataDir(), 'inbox.jsonl'),
   );
-  private outbox = new JsonlQueueStore<HiveEnvelope>(
-    path.join(hiveDataDir(), 'outbox.jsonl'),
-  );
+  private outbox = new HiveOutbox(hiveDataDir(), (text) => this.uiInfo(text));
   private localDlq = new JsonlQueueStore<InboxEntry>(
     path.join(hiveDataDir(), 'dlq.jsonl'),
   );
@@ -333,13 +335,16 @@ export class HiveService implements HiveTransport {
     private readonly config: Config,
     private readonly options: HiveServiceOptions,
   ) {
-    this.savedConfig = loadHiveConfig();
+    this.savedConfig = options.candidate ?? loadHiveConfig();
+    this.savedConfig.nickname ||= options.nickname || generateNickname();
     const identity = this.ensureIdentity();
     this.inbox.load();
-    this.outbox.load();
+
     this.localDlq.load();
     this.seen.load();
     this.processedSeen.load();
+    // Recover the crash window between inbox fsync and recording the id.
+    for (const { value } of this.inbox.entries()) this.seen.add(value.env.id);
 
     this.client = new HiveWireClient({
       url: options.url,
@@ -356,8 +361,9 @@ export class HiveService implements HiveTransport {
       // hostname: the hub rewrites hub-info.json on every start; if its
       // urlToken matches ours, its addresses are THIS hive's new front door.
       getFallbackUrls: () =>
-        hubInfoFallbackUrls(
-          options.url,
+        reconnectUrls(
+          this.savedConfig.url ?? options.url,
+          this.savedConfig.relayFingerprint,
           readJsonFile<HubInfoFile>(getHubInfoPath()),
         ),
       onUrlSwitched: (url) => {
@@ -371,6 +377,7 @@ export class HiveService implements HiveTransport {
       onLog: (text) => debugLogger.debug(text),
     });
 
+    this.outbox.attach(this.client);
     this.wireClientEvents();
   }
 
@@ -387,7 +394,13 @@ export class HiveService implements HiveTransport {
       cfg.nodeId = makeNodeId();
       cfg.nodePublicKeyPem = keys.publicKeyPem;
       cfg.nodePrivateKeyPem = keys.privateKeyPem;
-      this.persistConfig();
+      // Retain the new key even if the first reply is lost after enrollment.
+      saveHiveConfig({
+        ...loadHiveConfig(),
+        nodeId: cfg.nodeId,
+        nodePublicKeyPem: cfg.nodePublicKeyPem,
+        nodePrivateKeyPem: cfg.nodePrivateKeyPem,
+      });
     }
     return {
       nodeId: cfg.nodeId,
@@ -396,7 +409,9 @@ export class HiveService implements HiveTransport {
     };
   }
 
+  private verified = false;
   private persistConfig(): void {
+    if (this.options.candidate && !this.verified) return;
     // Never write an env-provided passphrase to disk.
     const toSave = { ...this.savedConfig };
     if (process.env['AUDITARIA_HIVE_PASSPHRASE']) {
@@ -430,7 +445,12 @@ export class HiveService implements HiveTransport {
     }
     return {
       nodeId: cfg.nodeId!,
-      nickname: this.options.nickname || cfg.nickname || generateNickname(),
+      nickname: cfg.nickname || this.options.nickname || generateNickname(),
+      project: label(
+        cfg.project ??
+          path.basename(this.config.getWorkingDir?.() ?? process.cwd()),
+      ),
+      role: label(cfg.role),
       machine: os.hostname(),
       platform: process.platform,
       cwdName: path.basename(this.config.getWorkingDir?.() ?? process.cwd()),
@@ -438,8 +458,8 @@ export class HiveService implements HiveTransport {
       clientKind: 'auditaria',
       capabilities,
       selfDescription:
-        this.options.description ||
         cfg.selfDescription ||
+        this.options.description ||
         `${provider} on ${os.hostname()} in ${path.basename(process.cwd())}`,
       status: this.currentStatus,
       exposesSubAgents: false,
@@ -481,9 +501,11 @@ export class HiveService implements HiveTransport {
     }
     for (const waiter of this.replyWaiters) {
       clearTimeout(waiter.timer);
+      waiter.resolve(undefined);
     }
     this.replyWaiters.clear();
     this.client.stop();
+    await this.processingLock;
     this.inbox.dispose();
     this.outbox.dispose();
     this.localDlq.dispose();
@@ -514,7 +536,7 @@ export class HiveService implements HiveTransport {
    */
   async admin(
     op: 'trust' | 'untrust' | 'remove' | 'invite',
-    fields: { nickname?: string; trust?: TrustLevel } = {},
+    fields: { nickname?: string; trust?: TrustLevel; localOnly?: boolean } = {},
   ): Promise<Record<string, unknown>> {
     const res = await this.client.admin(op, fields);
     if (!res.ok) throw new Error(res.error ?? 'admin operation failed');
@@ -525,15 +547,20 @@ export class HiveService implements HiveTransport {
 
   private wireClientEvents(): void {
     this.client.on('welcome', (info: { nickname?: string; trust?: string }) => {
+      this.verified = true;
+      rememberHiveAddress(
+        this.savedConfig.url,
+        this.savedConfig.relayFingerprint,
+      );
       // Persist the hub-registered nickname (it may have been suffixed).
       if (info.nickname && info.nickname !== this.savedConfig.nickname) {
         this.savedConfig.nickname = info.nickname;
-        this.persistConfig();
       }
+      this.persistConfig();
       this.uiInfo(
         `hive: connected as "${info.nickname}" (${info.trust === 'full' ? 'trusted' : 'consult'})`,
       );
-      this.flushOutbox();
+
       this.scheduleDrain(500);
     });
 
@@ -741,14 +768,15 @@ export class HiveService implements HiveTransport {
 
   /** True when handing a message to the model right now is appropriate. */
   private canDeliverNow(): boolean {
-    if (this.stopped || this.processing) return false;
+    if (this.stopped || this.processing || !this.client.isOnline())
+      return false;
     return this.isBoundaryIdle();
   }
 
   private async drainNext(): Promise<void> {
-    if (this.inbox.size === 0) return;
+    if (this.stopped || this.inbox.size === 0) return;
     this.sweepInbox();
-    if (this.inbox.size === 0) return;
+    if (this.inbox.size === 0 || !this.client.isOnline()) return;
 
     // AUDITARIA_HIVE_FEATURE: manual delivery holds inbound messages in the
     // durable inbox (custody chain untouched) for the model/user to pull via
@@ -1000,12 +1028,12 @@ export class HiveService implements HiveTransport {
     const live = this.client
       .getRoster()
       .find((e) => e.card.nodeId === entry.env.from);
-    return live?.trust ?? entry.fromTrust;
+    return live?.trust ?? 'consult';
   }
 
   /** Re-check the boundary after acquiring the lock (own-processing excluded). */
   private canDeliverNowUnlocked(): boolean {
-    if (this.stopped) return false;
+    if (this.stopped || !this.client.isOnline()) return false;
     return this.isBoundaryIdle();
   }
 
@@ -1029,6 +1057,12 @@ export class HiveService implements HiveTransport {
    * resuming auto — kick the drain loop so any backlog flushes (one turn per
    * boundary; rate-limiting the flood is deferred).
    */
+  setApprovalMode(mode: 'main' | 'approve'): void {
+    this.savedConfig.mode = mode;
+    this.persistConfig();
+    this.scheduleDrain(0);
+  }
+
   setDeliveryMode(mode: 'auto' | 'manual'): void {
     this.savedConfig.delivery = mode;
     this.persistConfig();
@@ -1528,13 +1562,7 @@ export class HiveService implements HiveTransport {
   }
 
   private resolveRecipient(to: string): string | undefined {
-    if (to === '*') return '*';
-    const roster = this.client.getRoster();
-    const direct = roster.find((e) => e.card.nodeId === to);
-    if (direct) return direct.card.nodeId;
-    const norm = to.trim().toLowerCase();
-    const byNick = roster.find((e) => e.card.nickname.toLowerCase() === norm);
-    return byNick?.card.nodeId;
+    return resolveRecipient(this.client.getRoster(), to);
   }
 
   private nicknameOf(nodeId: string): string | undefined {
@@ -1553,6 +1581,8 @@ export class HiveService implements HiveTransport {
     ackProcessed?: boolean;
     waitForReplySec?: number;
   }): Promise<SendResult> {
+    if (this.options.candidate && !this.verified)
+      throw new Error('Wait for verified Hive enrollment before sending.');
     const body = params.body ?? '';
     if (Buffer.byteLength(body, 'utf-8') > MAX_MESSAGE_BYTES - 2_048) {
       throw new Error(
@@ -1571,30 +1601,22 @@ export class HiveService implements HiveTransport {
     }
     const env = this.buildEnvelope({ ...params, to: recipient });
 
-    let states: Record<string, SendState | 'spooled'> = {};
-    if (this.client.isOnline()) {
-      try {
-        const res = await this.client.sendEnvelope(env);
-        states = res.states;
-        if (res.error) throw new Error(res.error);
-      } catch (e) {
-        // Connection dropped mid-send — spool for the reconnect flush.
-        this.outbox.enqueue(env);
-        states = { [recipient]: 'spooled' };
-        debugLogger.debug(
-          `hive: send spooled after error: ${e instanceof Error ? e.message : String(e)}`,
-        );
-      }
-    } else {
-      this.outbox.enqueue(env);
-      states = { [recipient]: 'spooled' };
+    const states = await this.outbox.send(env);
+    if (
+      !Object.values(states).some(
+        (s) => s === 'delivered' || s === 'queued' || s === 'spooled',
+      )
+    ) {
+      throw new Error(
+        'Hive did not accept the message: ' + Object.values(states).join(', '),
+      );
     }
-
     const result: SendResult = { id: env.id, thread: env.thread, states };
 
-    if (params.waitForReplySec && params.waitForReplySec > 0) {
+    if (!this.stopped && params.waitForReplySec && params.waitForReplySec > 0) {
       const waitSec = Math.min(params.waitForReplySec, MAX_WAIT_FOR_REPLY_SEC);
-      const expectedFrom = recipient === '*' ? undefined : recipient;
+      const expectedFrom =
+        recipient === '*' || recipient.startsWith('#') ? undefined : recipient;
       // A reply may ALREADY be in the inbox: the waiter is only registered
       // after sendEnvelope's relay round-trip resolves, and a fast peer's
       // answer (or a retry landing between calls) can be delivered during
@@ -1643,43 +1665,6 @@ export class HiveService implements HiveTransport {
     return result;
   }
 
-  private flushOutbox(): void {
-    for (const { seq, value } of this.outbox.entries()) {
-      void this.client
-        .sendEnvelope(value)
-        .then((res) => {
-          // sendEnvelope RESOLVES for every send-state (including
-          // rate-limited/queue-full/unknown-peer/error) — only clear the
-          // durable spool when the relay actually accepted the message for
-          // delivery. Otherwise it would be lost silently.
-          const states = Object.values(res.states ?? {});
-          const accepted =
-            !res.error &&
-            states.length > 0 &&
-            states.every((s) => s === 'delivered' || s === 'queued');
-          if (accepted) {
-            this.outbox.ack(seq);
-            return;
-          }
-          if (states.some((s) => s === 'rate-limited')) {
-            // Transient — keep spooled and retry on the next reconnect.
-            return;
-          }
-          // Terminal relay decision (queue-full → DLQ, unknown-peer,
-          // too-large): re-sending won't help. Clear the spool but tell the
-          // user so it isn't a silent drop.
-          this.outbox.ack(seq);
-          const to = this.nicknameOf(value.to) ?? value.to;
-          this.uiInfo(
-            `◇ hive: a spooled message to ${to} was not delivered (${res.error ?? states.join(', ')}).`,
-          );
-        })
-        .catch(() => {
-          /* connection dropped mid-flush — stays spooled for next reconnect */
-        });
-    }
-  }
-
   // ---------------- status card publishing ----------------
 
   /** Called from the drain loop and the idle-signal wiring. */
@@ -1701,27 +1686,23 @@ export class HiveService implements HiveTransport {
 
   async connect(params: HiveConnectParams): Promise<string> {
     await this.client.waitUntilOnline();
-    // A live service means we are already joined — and these bridged tools
-    // speak AS the node, so a caller trying to "re-join with its own name"
-    // is usually a separate agent wanting its own identity. Route it well
-    // instead of dead-ending it.
-    const wantsOwnIdentity = !!(params.nickname || params.description);
-    let text =
-      `Connected to the hive as "${this.getNickname()}" — that is this Auditaria NODE's identity, ` +
-      `and every agent using this node's hive tools shares it.`;
-    if (wantsOwnIdentity) {
-      text +=
-        `\nYou asked for a different nickname/description. Do NOT take over the node's identity for that ` +
-        `(and no need to ask the user for /hive leave). Options:\n` +
-        `- To appear as YOURSELF in the hive (own nickname, own inbox), use the standalone hive-mcp shim: ` +
-        `ask the user to run "/hive invite --mcp" for the one-line setup; once the shim is registered you ` +
-        `just call its hive_join_local tool — it discovers this machine's hive automatically, no invite or ` +
-        `passphrase needed — and you get your own identity, hive_wait and mail watcher, independent of this node.\n` +
-        `- To just tell peers what this node is working on, update the node's roster line with ` +
-        `hive_status {update_description: "..."} — no reconnect needed.`;
-    } else {
-      text += ` Use hive_status for the roster. To move this node to a DIFFERENT hive, the user must run /hive leave first.`;
+    const project = label(params.project);
+    const role = label(params.role);
+    if (project || role || params.description) {
+      if (project) this.savedConfig.project = project;
+      if (role) this.savedConfig.role = role;
+      if (params.description)
+        this.savedConfig.selfDescription = sanitizeInline(
+          params.description,
+          400,
+        );
+      this.persistConfig();
+      this.client.updateCard(this.buildCard());
     }
+    const text =
+      'Connected as "' +
+      this.getNickname() +
+      '" on this Auditaria node. Use hive_status for the roster.';
     return `${text}\n\n${HIVE_CAPABILITIES_GUIDE}`;
   }
 
@@ -1758,7 +1739,23 @@ export class HiveService implements HiveTransport {
     if (params.wait_for_reply_sec) {
       if (result.reply) {
         const nick = this.nicknameOf(result.reply.from) ?? result.reply.from;
-        text += `\n\nReply from ${nick} (thread ${result.reply.thread}):\n${result.reply.body}`;
+        const trust =
+          this.getRoster().find((e) => e.card.nodeId === result.reply?.from)
+            ?.trust ?? 'consult';
+        text +=
+          '\n\nReply from ' +
+          nick +
+          ':\n' +
+          buildFencedMessage(
+            {
+              env: result.reply,
+              fromNickname: nick,
+              receivedAt: Date.now(),
+              seq: 0,
+              fromTrust: trust,
+            },
+            trust,
+          );
       } else {
         // A timeout is NOT a delivery failure — the send states above already
         // show the message was delivered/queued. The peer was just busy (or
@@ -1778,7 +1775,11 @@ export class HiveService implements HiveTransport {
       this.client.updateCard({ selfDescription: desc });
     }
     const state = this.client.getState();
-    const roster = this.client.getRoster();
+    const roster = this.client
+      .getRoster()
+      .filter(
+        (e) => matchesPeer(e.card, params) && (!params.online_only || e.online),
+      );
     const lines: string[] = [];
     lines.push(
       `Hive connection: ${state === 'online' ? 'online' : state} | you are "${this.getNickname()}" (${this.client.getTrust() ?? '?'})`,
@@ -1790,7 +1791,7 @@ export class HiveService implements HiveTransport {
         : []),
     );
     // AUDITARIA_HIVE_FEATURE: always surface the current delivery posture first.
-    lines.push(this.deliveryStateLine());
+    lines.push(this.deliveryStateLine(), this.outbox.summary);
     if (this.getDeliveryMode() === 'manual') {
       lines.push(
         '  Reminder: auto-push is OFF — keep calling hive_check between steps to receive peer messages.',
@@ -1805,7 +1806,9 @@ export class HiveService implements HiveTransport {
       for (const entry of roster) {
         const c = entry.card;
         const bits = [
+          ...routeInfo(c),
           entry.online ? c.status : 'offline',
+          entry.temporary ? 'temporary' : '',
           `trust=${entry.trust}`,
           c.machine ? `machine=${c.machine}` : undefined,
           c.provider ? `provider=${c.provider}` : undefined,
@@ -1837,6 +1840,7 @@ export class HiveService implements HiveTransport {
   }
 
   async check(params: HiveCheckParams): Promise<string> {
+    this.sweepInbox();
     const max = Math.max(1, Math.min(params.max_messages ?? 10, 50));
     const drained: InboxEntry[] = [];
     for (const { seq, value } of this.inbox.entries()) {
@@ -1860,7 +1864,7 @@ export class HiveService implements HiveTransport {
       drained.push(value);
     }
     // AUDITARIA_HIVE_FEATURE: a pull IS a consume — keep the roster honest.
-    if (drained.length > 0) {
+    if (drained.length > 0 || this.getDeliveryMode() === 'manual') {
       this.lastConsumedTs = Date.now();
       this.client.updateCard({ lastConsumedTs: this.lastConsumedTs });
     }

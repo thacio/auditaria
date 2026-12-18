@@ -20,9 +20,16 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { hiveInstanceKey, checkPidLock, acquirePidLock } from './hivePaths.js';
 import { readJsonFile, writeJsonFile } from './HiveStore.js';
-import { urlTokenOf, preferLocalHiveUrl } from './hivePolicy.js';
+import { shortHash } from './HiveCrypto.js';
+import {
+  hubInfoFallbackUrls,
+  hiveAddress,
+  urlTokenOf,
+  preferLocalHiveUrl,
+} from './hivePolicy.js';
 import type { HubInfoFile } from './types.js';
 
 // -------------------------------------------------------------------
@@ -63,13 +70,17 @@ export interface ShimInstance {
   inboxPath: string;
   seenPath: string;
   lockPath: string;
+  cleanup?: () => void;
 }
 
 export function shimInstancePaths(
   key: string,
   homedir = os.homedir(),
 ): ShimInstance {
-  const dir = getShimInstanceDir(key, homedir);
+  return instancePaths(key, getShimInstanceDir(key, homedir));
+}
+
+function instancePaths(key: string, dir: string): ShimInstance {
   return {
     key,
     dir,
@@ -90,7 +101,7 @@ export function shimInstancePaths(
  */
 export function acquireShimInstance(
   baseKey: string,
-  maxInstances = 9,
+  maxInstances = 128,
   homedir = os.homedir(),
 ): ShimInstance | undefined {
   for (let n = 1; n <= maxInstances; n++) {
@@ -99,6 +110,45 @@ export function acquireShimInstance(
     if (acquirePidLock(inst.lockPath)) return inst;
   }
   return undefined;
+}
+
+// One-shot workers must never inherit the durable mailbox for their cwd.
+// A hard kill can skip dispose. Sweep only generated worker directories
+// with a dead owner on the next launch, outside normal peer discovery.
+export function acquireWorkerInstance(): ShimInstance {
+  const root = path.join(os.homedir(), '.auditaria', 'hive', 'workers');
+  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+  function cleanup(dir: string) {
+    try {
+      if (path.dirname(dir) !== root || !fs.lstatSync(dir).isDirectory())
+        return;
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (entry.isFile()) fs.unlinkSync(path.join(dir, entry.name));
+      }
+      fs.rmdirSync(dir);
+    } catch {
+      /* another sweep or a file in use */
+    }
+  }
+  for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !/^worker_[a-f0-9-]{36}$/.test(entry.name))
+      continue;
+    const dir = path.join(root, entry.name);
+    try {
+      if (
+        Date.now() - fs.statSync(dir).mtimeMs > 120_000 &&
+        !checkPidLock(path.join(dir, 'instance.lock'))
+      )
+        cleanup(dir);
+    } catch {
+      /* disposed during sweep */
+    }
+  }
+  const key = 'worker_' + randomUUID();
+  const inst = instancePaths(key, path.join(root, key));
+  if (!acquirePidLock(inst.lockPath))
+    throw new Error('Could not claim a temporary Hive identity.');
+  return { ...inst, cleanup: () => cleanup(inst.dir) };
 }
 
 /** Live PID currently holding an instance, or undefined. */
@@ -114,6 +164,8 @@ export function shimInstanceHolder(
 // -------------------------------------------------------------------
 
 export interface ShimInstanceConfig {
+  project?: string;
+  role?: string;
   nodeId?: string;
   nodePublicKeyPem?: string;
   nodePrivateKeyPem?: string;
@@ -201,39 +253,99 @@ export function resolveShimConnection(params: {
 // Zero-config local hive discovery (hive_join_local)
 // -------------------------------------------------------------------
 
-/**
- * Find the hive this machine is already part of, with NO invite from the
- * user: the hub's discovery file plus the saved connection of any local
- * Auditaria peer. An agent already running on this machine sits inside the
- * same user/filesystem trust domain as those files, so joining from them
- * grants nothing the agent could not already read — it just removes the
- * copy-paste ceremony that left agents stranded.
- *
- * Sources, strongest first:
- *  1. env passphrase + hub-info.json (hub machine, secret kept off disk)
- *  2. the hub-hosting Auditaria instance's saved config
- *  3. the most recently updated Auditaria instance config with a saved hive
- *  4. the legacy machine-wide ~/.auditaria/hive.json
- * When the saved URL is this machine's own hub, the loopback address is
- * preferred (immune to quick-tunnel rotation).
- */
+/** A verified remote address learned by one peer helps other local peers
+ * with the same pin recover from a rotating tunnel. No passphrase here. */
+function routePath(pin: string, home: string) {
+  return path.join(
+    home,
+    '.auditaria',
+    'hive',
+    'routes',
+    shortHash(pin, 24) + '.json',
+  );
+}
+
+export function rememberHiveAddress(
+  url: string | undefined,
+  pin: string | undefined,
+  home = os.homedir(),
+) {
+  if (!pin || !url || !/^https:|^wss:/.test(url) || !hiveAddress(url)) return;
+  try {
+    const file = routePath(pin, home);
+    if (readJsonFile<{ url: string }>(file)?.url !== url)
+      writeJsonFile(file, { url });
+  } catch {
+    /* Address sharing is optional. Enrollment is persisted separately. */
+  }
+}
+
+export function reconnectUrls(
+  url: string,
+  pin: string | undefined,
+  info: HubInfoFile | undefined,
+  home = os.homedir(),
+): string[] {
+  const local = hubInfoFallbackUrls(url, info);
+  if (!pin || info?.urlToken === urlTokenOf(url)) return local;
+  const known = readJsonFile<{ url: string }>(routePath(pin, home))?.url;
+  if (
+    known &&
+    known !== url &&
+    hiveAddress(known) &&
+    urlTokenOf(known) === urlTokenOf(url)
+  )
+    return [known];
+  return local;
+}
+
 export function discoverLocalHive(
   homedir = os.homedir(),
   env: NodeJS.ProcessEnv = process.env,
-): (ShimConnection & { source: string }) | undefined {
-  const hubInfo = readJsonFile<HubInfoFile>(
+  id?: string,
+) {
+  const choices = discoverHives(homedir, env);
+  if (id) return choices.find((c) => c.id === id);
+  if (choices.length > 1 && !choices[0].local)
+    throw new Error(
+      'Multiple saved hives. Select a hive ID. ' + formatDiscovery(choices),
+    );
+  return choices[0];
+}
+
+export function formatDiscovery(choices = discoverHives()): string {
+  if (!choices.length)
+    return 'No saved hive found. Host locally with /hive start or use an invite.';
+  return (
+    'Available Hive IDs (hive_connect with hive):\n' +
+    choices
+      .map(
+        (c) =>
+          c.id +
+          ' · ' +
+          (c.local
+            ? 'local hub'
+            : new URL(c.url).host + ' (saved, reachability unknown)'),
+      )
+      .join('\n')
+  );
+}
+
+export function discoverHives(
+  homedir = os.homedir(),
+  env: NodeJS.ProcessEnv = process.env,
+) {
+  let hubInfo = readJsonFile<HubInfoFile>(
     path.join(homedir, '.auditaria', 'hive', 'hub-info.json'),
   );
-  const envPass = envPassphrase(env);
-  if (envPass && hubInfo?.loopbackUrl) {
-    return {
-      url: hubInfo.loopbackUrl.replace(/\/+$/, ''),
-      passphrase: envPass,
-      persistPassphrase: false,
-      source: 'local hub discovery + env passphrase',
-    };
+  if (hubInfo?.pid) {
+    try {
+      process.kill(hubInfo.pid, 0);
+    } catch {
+      hubInfo = undefined;
+    }
   }
-
+  const envPass = envPassphrase(env);
   interface Candidate {
     url: string;
     passphrase?: string;
@@ -243,14 +355,25 @@ export function discoverLocalHive(
     relayFingerprint?: string;
   }
   const candidates: Candidate[] = [];
-  const pushCandidate = (configPath: string, source: string) => {
+  const pushCandidate = (configPath: string, source: string, shim = false) => {
     const cfg = readJsonFile<{
       url?: string;
       passphrase?: string;
-      hub?: unknown;
+      autojoin?: boolean;
       relayFingerprint?: string;
     }>(configPath);
-    if (!cfg?.url) return;
+    if (!cfg?.url || !hiveAddress(cfg.url)) return;
+    // An old shim can retain a pin and a dead loopback address. Only a
+    // current hub advertisement makes that address a local join candidate.
+    const isHub =
+      !!hubInfo?.urlToken && urlTokenOf(cfg.url) === hubInfo.urlToken;
+    if (
+      shim &&
+      (!cfg.relayFingerprint ||
+        cfg.autojoin !== true ||
+        (!isHub && !/^(https|wss):/.test(cfg.url)))
+    )
+      return;
     if (!cfg.passphrase && !envPass) return;
     let mtime = 0;
     try {
@@ -261,13 +384,22 @@ export function discoverLocalHive(
     candidates.push({
       url: cfg.url,
       passphrase: cfg.passphrase,
-      isHub: !!hubInfo?.urlToken && urlTokenOf(cfg.url) === hubInfo.urlToken,
+      isHub,
       mtime,
       source,
       relayFingerprint: cfg.relayFingerprint,
     });
   };
 
+  const shims = path.join(homedir, '.auditaria', 'hive', 'shim');
+  try {
+    for (const name of fs.readdirSync(shims)) {
+      const file = path.join(shims, name, 'shim.json');
+      pushCandidate(file, 'locally enrolled MCP peer', true);
+    }
+  } catch {
+    /* No local shim directory. */
+  }
   const instRoot = path.join(homedir, '.auditaria', 'hive', 'instances');
   try {
     for (const name of fs.readdirSync(instRoot)) {
@@ -284,22 +416,37 @@ export function discoverLocalHive(
     'legacy hive.json',
   );
 
-  if (candidates.length === 0) {
-    return undefined;
+  if (envPass && hubInfo?.loopbackUrl && hiveAddress(hubInfo.loopbackUrl)) {
+    candidates.push({
+      url: hubInfo.loopbackUrl,
+      isHub: true,
+      mtime: 0,
+      source: 'local hub discovery + env passphrase',
+    });
   }
-
   candidates.sort(
     (a, b) => Number(b.isHub) - Number(a.isHub) || b.mtime - a.mtime,
   );
-  const best = candidates[0];
-  const url = preferLocalHiveUrl(best.url, hubInfo);
-  return {
-    url: url.replace(/\/+$/, ''),
-    passphrase: envPass ?? best.passphrase!,
-    relayFingerprint: best.relayFingerprint,
-    persistPassphrase: !envPass,
-    source: best.source,
-  };
+  const result: Array<
+    ShimConnection & { id: string; source: string; local: boolean }
+  > = [];
+  const ids = new Set<string>();
+  for (const c of candidates) {
+    const id = 'h_' + shortHash(urlTokenOf(c.url)!);
+    if (ids.has(id)) continue;
+    ids.add(id);
+    result.push({
+      id,
+      url: preferLocalHiveUrl(c.url, hubInfo).replace(/\/+$/, ''),
+      passphrase: envPass ?? c.passphrase!,
+      relayFingerprint:
+        (c.isHub ? hubInfo?.relayFingerprint : undefined) ?? c.relayFingerprint,
+      persistPassphrase: !envPass,
+      source: c.source,
+      local: c.isHub,
+    });
+  }
+  return result;
 }
 
 // -------------------------------------------------------------------

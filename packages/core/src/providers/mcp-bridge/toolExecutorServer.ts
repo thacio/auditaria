@@ -35,6 +35,8 @@ function readCallId(url: string | undefined): string | undefined {
 }
 // AUDITARIA_WORKFLOW_END
 
+// AUDITARIA_HIVE_FEATURE: scoped work and --expose-mcp HTTP clients.
+import { createHiveMcpBridge, type HiveMcpBridge } from './hiveMcpBridge.js';
 const BASE_PORT = 19751;
 const MAX_PORT_ATTEMPTS = 20;
 
@@ -75,6 +77,7 @@ export class ToolExecutorServer {
   private hookDrivers = new Map<string, HookEventHandler>();
 
   // AUDITARIA_AGENT_SESSION: only issued scope ids can select a project.
+  private hive?: HiveMcpBridge;
   private readonly scopes = new Map<string, AgentBridgeScope>();
 
   constructor(
@@ -86,6 +89,7 @@ export class ToolExecutorServer {
     this.scopes.set(id, scope);
     return () => {
       this.scopes.delete(id);
+      if (scope.hivePeer) this.hive?.release(scope.hivePeer.id);
     };
   }
 
@@ -149,10 +153,13 @@ export class ToolExecutorServer {
         resolve();
       });
     });
-    return port;
+    const bound = server.address();
+    return bound && typeof bound !== 'string' ? bound.port : port;
   }
 
   stop(): void {
+    this.hive?.dispose();
+    this.hive = undefined;
     this.scopes.clear();
     this.lastReturnDisplays.clear();
     if (this.server) {
@@ -251,8 +258,8 @@ export class ToolExecutorServer {
           serveMcp(
             req,
             res,
-            () => this.listTools(undefined, scope),
-            (request) => this.dispatch(request, scope),
+            () => this.listTools(undefined, scope, true),
+            (request, signal) => this.dispatch(request, scope, true, signal),
           ),
         )
         .catch(() => {
@@ -321,14 +328,32 @@ export class ToolExecutorServer {
   }
   // AUDITARIA_CLAUDE_PROVIDER_END
 
+  // AUDITARIA_HIVE_FEATURE: never fall back to the host identity on /mcp.
+  private peerTools(scope?: AgentBridgeScope) {
+    if (scope && !scope.hivePeer) return [];
+    if (!this.registry.getAllTools().some((t) => t.name === 'hive_connect'))
+      return [];
+    this.hive ??= createHiveMcpBridge();
+    return this.hive?.tools ?? [];
+  }
+
   private listTools(
     callId?: string,
     scope?: AgentBridgeScope,
+    http = false,
   ): BridgeableToolSchema[] {
     // AUDITARIA_WORKFLOW: StructuredOutput is served only to a bridge that
     // names a workflow call with a registered schema — with THAT schema.
     const schema = callId ? structuredOutputSchemaFor(callId) : undefined;
-    return this.getBridgeableTools(scope).flatMap((t) => {
+    const tools = this.getBridgeableTools(scope);
+    const visible =
+      http || scope || callId
+        ? [
+            ...tools.filter((t) => !t.name.startsWith('hive_')),
+            ...(http || scope ? this.peerTools(scope) : []),
+          ]
+        : tools;
+    return visible.flatMap((t) => {
       if (t.name !== STRUCTURED_OUTPUT_TOOL_NAME) return [t];
       return schema ? [{ ...t, inputSchema: bridgeSchemaFor(schema) }] : [];
     });
@@ -379,7 +404,29 @@ export class ToolExecutorServer {
   private async dispatch(
     request: ToolExecuteRequest,
     scope?: AgentBridgeScope,
+    http = false,
+    signal?: AbortSignal,
   ): Promise<ToolExecuteResponse & { status?: number }> {
+    // An unscoped workflow call must not inherit the host's Hive identity.
+    if (!http && !scope && request.callId && request.tool.startsWith('hive_')) {
+      return {
+        status: 404,
+        isError: true,
+        content: 'Hive unavailable for unscoped workflow calls',
+      };
+    }
+    if ((http || scope) && request.tool.startsWith('hive_')) {
+      if (
+        !this.peerTools(scope).some((t) => t.name === request.tool) ||
+        !this.hive
+      )
+        return {
+          status: 404,
+          isError: true,
+          content: 'Hive peer unavailable in this session',
+        };
+      return this.hive.execute(request, scope?.hivePeer, signal);
+    }
     const tool = this.registry
       .getAllTools()
       .find(

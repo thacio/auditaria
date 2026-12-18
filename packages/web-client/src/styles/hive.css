@@ -1,0 +1,555 @@
+/* WEB_INTERFACE_FEATURE: Local Hive management */
+.hive-panel {
+  width: min(780px, 96vw);
+  max-width: 96vw;
+  margin: auto;
+  padding: 0;
+  color: var(--text);
+  background: var(--panel-bg, var(--surface));
+  box-shadow: var(--shadow-lg);
+  font: 14px/1.5 var(--font-ui, system-ui);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+}
+.hive-panel::backdrop {
+  background: rgba(9, 14, 20, 0.55);
+}
+.hive-panel [hidden] {
+  display: none;
+}
+.hive-panel header,
+.hive-panel .hive-row,
+#hive-controls,
+.hive-panel .hive-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.hive-panel header {
+  padding: 15px 22px;
+  border-bottom: 1px solid var(--border);
+}
+.hive-panel h2,
+.hive-panel h3 {
+  margin: 0;
+  font-weight: 600;
+  color: var(--text);
+}
+.hive-panel h2 {
+  font-size: 20px;
+}
+.hive-panel h3 {
+  font-size: 16px;
+  margin: 21px auto 10px 0;
+}
+.hive-panel .hive-label {
+  font-size: 13px;
+  color: var(--text-muted);
+  margin-right: auto;
+}
+.hive-panel [data-active='true'] {
+  color: var(--accent);
+}
+.hive-panel .hive-scroll {
+  padding: 18px 22px 24px;
+  max-height: calc(88dvh - 80px);
+  overflow: auto;
+}
+.hive-panel .hive-scroll[inert] {
+  opacity: 0.7;
+}
+.hive-panel button,
+.hive-panel input,
+.hive-panel select {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font: inherit;
+  font-size: 13px;
+  background: var(--surface-alt, var(--surface));
+  color: var(--text);
+  padding: 7px 11px;
+  min-width: 0;
+}
+.hive-panel input {
+  background: var(--input-bg);
+  color: var(--input-text, var(--text));
+}
+.hive-panel button {
+  cursor: pointer;
+}
+.hive-panel button:hover,
+.hive-panel button:focus-visible {
+  border-color: var(--accent);
+  background: var(--surface-hover);
+}
+.hive-panel [data-op='stop'],
+.hive-panel [data-op='remove'],
+.hive-panel [data-op='revoke'] {
+  color: var(--error, #e16b64);
+}
+.hive-panel [data-op='stop'] {
+  margin-left: auto;
+}
+.hive-panel [data-op='start'],
+.hive-panel [data-op='resume'],
+.hive-panel [data-op='invite'] {
+  border-color: var(--accent);
+  font-weight: 600;
+}
+.hive-panel p,
+.hive-panel small {
+  display: block;
+  color: var(--text-muted);
+  font-size: 13px;
+  margin: 6px 0 0;
+}
+.hive-panel p {
+  margin: 10px 0;
+}
+.hive-panel .hive-item {
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+}
+.hive-panel .hive-item > div {
+  flex: 1 1 210px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.hive-panel .hive-item small {
+  margin: 2px 0 0;
+}
+#hive-summary:not(:empty) {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 10px;
+  margin-bottom: 16px;
+}
+#hive-summary > div {
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt, var(--surface));
+  padding: 10px 14px;
+}
+#hive-summary strong {
+  font-size: 18px;
+  font-weight: 600;
+}
+#hive-summary small {
+  margin: 0;
+}
+#hive-alert {
+  background: var(--surface-hover);
+  border-left: 3px solid var(--error, #e16b64);
+  padding: 10px;
+  margin-bottom: 12px;
+  overflow-wrap: anywhere;
+}
+#hive-search {
+  min-width: 210px;
+  margin: 12px 0 0;
+}
+#hive-secret input {
+  flex: 1 1 210px;
+}
+#hive-secret {
+  margin-bottom: 10px;
+}
+#hive-peers {
+  max-height: 32dvh;
+  overflow: auto;
+}
+@media (max-width: 580px) {
+  #hive-summary:not(:empty) {
+    grid-template-columns: repeat(2, 1fr);
+  }
+  .hive-panel header,
+  .hive-panel .hive-scroll {
+    padding: 12px;
+  }
+  .hive-panel .hive-label {
+    order: 5;
+    width: 100%;
+  }
+  .hive-panel h2 {
+    margin-right: auto;
+  }
+  .hive-panel .hive-scroll {
+    max-height: calc(93dvh - 110px);
+  }
+  .hive-panel [data-op='stop'] {
+    margin-left: 0;
+  }
+  .hive-panel .hive-item > div {
+    flex-basis: 100%;
+  }
+}
+
+/* Relay history and project relationships */
+.hive-panel.hive-wide {
+  width: min(1110px, 96vw);
+}
+.hive-panel:has(#hive-tabs:not([hidden])) .hive-scroll {
+  max-height: calc(91dvh - 125px);
+}
+#hive-tabs:not([hidden]) {
+  display: flex;
+  gap: 22px;
+  padding: 0 22px;
+  border-bottom: 1px solid var(--border);
+}
+#hive-tabs button {
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  padding: 10px 1px;
+  color: var(--text-muted);
+  font-weight: 600;
+}
+#hive-tabs button[aria-pressed='true'] {
+  border-color: var(--accent);
+  color: var(--text);
+}
+#hive-activity {
+  --ha-line: var(--border);
+  --ha-soft: color-mix(in srgb, var(--accent) 8%, transparent);
+  --ha-active: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+#hive-activity .ha-filters,
+#hive-activity footer,
+.ha-context,
+.ha-heading,
+.ha-recipient,
+.ha-axis {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+#hive-activity .ha-filters input {
+  flex: 1 1 215px;
+}
+#hive-activity .ha-filters select {
+  flex: 1 1 95px;
+  max-width: 165px;
+  text-overflow: ellipsis;
+}
+#hive-activity footer {
+  margin-top: 18px;
+  padding-top: 12px;
+  border-top: 1px solid var(--ha-line);
+}
+#hive-activity footer small {
+  margin: 0;
+  flex: 1 1 180px;
+}
+#hive-activity footer select {
+  margin-left: 6px;
+}
+.ha-context {
+  margin: 13px 0;
+  font-variant-numeric: tabular-nums;
+}
+.ha-context strong {
+  font-size: 13px;
+}
+#hive-activity .ha-chip {
+  padding: 3px 9px;
+  border-radius: 14px;
+  background: var(--ha-soft);
+}
+#hive-activity .ha-empty {
+  margin: 12px 0;
+  padding: 64px 20px;
+  text-align: center;
+  border: 1px dashed var(--ha-line);
+  border-radius: 12px;
+}
+#hive-activity button:disabled {
+  cursor: default;
+  opacity: 0.56;
+}
+.ha-error,
+.ha-warning {
+  padding: 12px;
+  color: var(--error, #e16b64);
+}
+.ha-chart {
+  margin: 8px 0 16px;
+}
+.ha-bars {
+  height: 56px;
+  display: flex;
+  align-items: end;
+  gap: 3px;
+  border-bottom: 1px solid var(--ha-line);
+  background: linear-gradient(
+    transparent 48%,
+    var(--ha-line) 49%,
+    transparent 50%
+  );
+}
+#hive-activity .ha-bars button {
+  height: 100%;
+  flex: 1;
+  padding: 0;
+  border: 0;
+  background: none;
+  display: flex;
+  align-items: end;
+}
+.ha-bars button span {
+  width: 100%;
+  background: var(--accent);
+  opacity: 0.65;
+  border-radius: 4px 4px 0 0;
+}
+.ha-bars button:hover span,
+.ha-bars button:focus span {
+  opacity: 1;
+}
+.ha-axis,
+.ha-recipient {
+  justify-content: space-between;
+}
+#hive-activity .ha-axis small {
+  font-size: 11px;
+}
+.ha-columns,
+.ha-network {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+  gap: 16px;
+}
+.ha-list,
+.ha-inspector,
+.ha-links,
+.ha-plot {
+  border: 1px solid var(--ha-line);
+  border-radius: 12px;
+  overflow: auto;
+  max-height: clamp(300px, 45dvh, 510px);
+  overscroll-behavior: contain;
+}
+.ha-list {
+  position: relative;
+}
+#hive-activity .ha-message,
+#hive-activity .ha-link {
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr) auto;
+  gap: 11px;
+  align-items: center;
+  padding: 12px;
+  width: 100%;
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid var(--ha-line);
+  border-radius: 0;
+  text-align: left;
+}
+#hive-activity .ha-message:hover,
+#hive-activity .ha-link:hover {
+  background: var(--ha-soft);
+}
+#hive-activity .ha-message[aria-pressed='true'] {
+  background: var(--ha-soft);
+  box-shadow: inset 3px 0 var(--accent);
+}
+.ha-message strong,
+.ha-preview {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ha-preview {
+  color: var(--text-muted);
+  margin-top: 3px;
+}
+.ha-time {
+  font-size: 11px;
+  text-align: right;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.ha-time .ha-receipt {
+  display: block;
+  margin-top: 4px;
+}
+.ha-avatar {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-content: center;
+  border-radius: 50%;
+  font-size: 12px;
+  font-weight: 650;
+  background: color-mix(in srgb, var(--peer) 17%, transparent);
+  border: 1px solid var(--peer);
+  color: var(--text);
+}
+.ha-receipt {
+  font-size: 11px;
+  padding: 1px 7px;
+  text-align: center;
+  background: var(--ha-soft);
+  border-radius: 12px;
+  color: var(--text);
+}
+.ha-receipt[data-state='processed'] {
+  background: color-mix(in srgb, #26ae86 22%, transparent);
+}
+.ha-receipt[data-state='expired'],
+.ha-receipt[data-state='failed'] {
+  background: color-mix(in srgb, #e85656 22%, transparent);
+}
+.ha-receipt[data-state='queued'],
+.ha-receipt[data-state='pending'] {
+  background: color-mix(in srgb, #eea439 22%, transparent);
+}
+.ha-inspector {
+  padding: 16px;
+  overflow-wrap: anywhere;
+}
+.ha-heading > div,
+.ha-recipient > div {
+  flex: 1;
+  min-width: 0;
+}
+#hive-activity .ha-heading small,
+#hive-activity .ha-recipient small {
+  margin: 0;
+  font-size: 12px;
+}
+.ha-body {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  margin: 16px 0;
+  font-size: 14px;
+  line-height: 1.55;
+}
+#hive-activity .ha-id {
+  font-family: monospace;
+  font-size: 11px;
+  display: inline-block;
+  vertical-align: middle;
+  margin: 4px 8px;
+}
+#hive-activity .ha-recipient {
+  border-top: 1px solid var(--ha-line);
+  padding: 9px 0;
+  font-size: 13px;
+}
+#hive-activity .ha-more {
+  display: block;
+  margin: 12px auto;
+}
+.ha-network {
+  grid-template-columns: minmax(0, 2.1fr) minmax(230px, 1fr);
+}
+.ha-network .ha-plot,
+.ha-network .ha-links {
+  max-height: clamp(355px, 56dvh, 550px);
+}
+.ha-plot {
+  background: radial-gradient(circle, var(--ha-line) 0.7px, transparent 1px) 0
+    0/18px 18px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+.ha-plot > svg {
+  display: block;
+  width: 100%;
+  min-height: 0;
+}
+.ha-plot > small {
+  padding: 4px 10px 12px;
+  text-align: center;
+}
+.ha-vertex,
+.ha-edge {
+  cursor: pointer;
+}
+.ha-vertex circle {
+  fill: var(--panel-bg, var(--surface));
+}
+.ha-vertex text {
+  fill: var(--text);
+  font: 600 13px var(--font-ui, system-ui);
+  text-anchor: middle;
+  stroke: var(--panel-bg, var(--surface));
+  stroke-width: 5px;
+  paint-order: stroke;
+}
+.ha-edge line:last-child {
+  stroke: var(--accent);
+  opacity: 0.46;
+}
+.ha-edge:is(:hover, :focus) line:last-child {
+  opacity: 1;
+}
+.ha-vertex:is(:hover, :focus) circle {
+  stroke-width: 4px;
+}
+#hive-activity .ha-links h3 {
+  font-size: 14px;
+  margin: 0;
+  padding: 12px;
+  border-bottom: 1px solid var(--ha-line);
+}
+#hive-activity .ha-link {
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 2px 8px;
+  overflow-wrap: anywhere;
+}
+#hive-activity .ha-link small {
+  margin: 0;
+  font-size: 12px;
+  grid-column: 1;
+}
+#hive-activity .ha-link b {
+  grid-column: 2;
+  grid-row: 1/3;
+  border-radius: 14px;
+  background: var(--ha-soft);
+  padding: 3px 9px;
+  font-variant-numeric: tabular-nums;
+}
+@media (max-width: 720px) {
+  .ha-columns,
+  .ha-network {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  #hive-activity .ha-filters input {
+    flex-basis: 100%;
+  }
+  .ha-axis small:nth-child(2) {
+    display: none;
+  }
+  #hive-tabs {
+    padding: 0 12px;
+    gap: 14px;
+  }
+  .ha-list {
+    max-height: 240px;
+  }
+  .ha-network .ha-plot {
+    justify-content: flex-start;
+    overflow: auto;
+    align-items: flex-start;
+  }
+  .ha-plot > svg {
+    min-width: 520px;
+    min-height: 330px;
+  }
+  .hive-panel:has(#hive-tabs:not([hidden])) .hive-scroll {
+    max-height: calc(91dvh - 150px);
+  }
+}

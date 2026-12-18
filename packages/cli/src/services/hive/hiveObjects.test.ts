@@ -284,3 +284,99 @@ describe('formatObjectOpResult', () => {
     expect(empty).toContain('Create one');
   });
 });
+
+it('enforces lease ownership, expiry, stale tokens, and optimistic task updates', () => {
+  const objects: Record<string, HiveObjectRecord> = {};
+  const a = { nodeId: 'a', trust: 'full' as const, now: 1000 };
+  const b = { ...a, nodeId: 'b' };
+  const acquire = { action: 'acquire' as const, name: 'gpu0', ttl_sec: 60 };
+  const rec = applyObjectOp(objects, acquire, a).record!;
+  const id = rec.id;
+  const lease_token = rec.lease!.token;
+  expect(applyObjectOp(objects, { ...acquire, name: 'GPU0' }, b).ok).toBe(
+    false,
+  );
+  expect(
+    applyObjectOp(objects, { action: 'release', lease_token, id }, b).ok,
+  ).toBe(false);
+  expect(applyObjectOp(objects, { action: 'delete', id }, a).ok).toBe(false);
+  expect(
+    applyObjectOp(objects, { action: 'update', status: 'available', id }, b).ok,
+  ).toBe(false);
+  expect(
+    applyObjectOp(
+      objects,
+      { action: 'renew', lease_token, id, ttl_sec: 120 },
+      a,
+    ).ok,
+  ).toBe(true);
+  expect(applyObjectOp(objects, acquire, { ...b, now: 61001 }).ok).toBe(false);
+  a.now = 121001;
+  expect(applyObjectOp(objects, acquire, { ...a, trust: 'consult' }).ok).toBe(
+    false,
+  );
+  expect(applyObjectOp(objects, acquire, a).ok).toBe(true);
+  expect(
+    applyObjectOp(objects, { action: 'release', lease_token, id }, a).ok,
+  ).toBe(false);
+  expect(
+    applyObjectOp(
+      objects,
+      { action: 'release', lease_token: rec.lease!.token, id },
+      a,
+    ).ok,
+  ).toBe(true);
+  const expected_version = rec.version;
+  expect(
+    applyObjectOp(
+      objects,
+      { action: 'update', expected_version, id, note: 'first' },
+      a,
+    ).ok,
+  ).toBe(true);
+  expect(
+    applyObjectOp(
+      objects,
+      { action: 'update', expected_version, id, note: 'second' },
+      b,
+    ).error,
+  ).toMatch(/conflict/i);
+});
+
+it('reserves any shared object by id without changing its workflow status', () => {
+  const objects: Record<string, HiveObjectRecord> = {};
+  const task = applyObjectOp(
+    objects,
+    { action: 'create', name: 'Trailer', type: 'task', status: 'review' },
+    FULL,
+  ).record!;
+  const lease = applyObjectOp(
+    objects,
+    { action: 'acquire', id: task.id },
+    FULL_B,
+  ).record!.lease!;
+  expect(task.status).toBe('review');
+  expect(
+    applyObjectOp(objects, { action: 'acquire', id: task.id }, FULL).ok,
+  ).toBe(false);
+  expect(
+    applyObjectOp(
+      objects,
+      { action: 'release', id: task.id, lease_token: lease.token },
+      FULL_B,
+    ).ok,
+  ).toBe(true);
+  expect(task.status).toBe('review');
+  expect(task.lease).toBeUndefined();
+  applyObjectOp(
+    objects,
+    { action: 'acquire', id: task.id, ttl_sec: 1 },
+    { ...FULL, now: 100 },
+  );
+  applyObjectOp(
+    objects,
+    { action: 'update', id: task.id, note: 'edit after expiry' },
+    { ...FULL, now: 1500 },
+  );
+  expect(task.status).toBe('review');
+});

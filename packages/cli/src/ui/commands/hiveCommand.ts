@@ -37,24 +37,38 @@ import {
   acquirePidLock,
   releasePidLock,
 } from '../../services/hive/hivePaths.js';
-import { preferLocalHiveUrl } from '../../services/hive/hivePolicy.js';
-import { pushHiveToCliDisplay } from '../../services/hive/HiveBridge.js';
+import {
+  hiveAddress,
+  urlTokenOf,
+  preferLocalHiveUrl,
+} from '../../services/hive/hivePolicy.js';
+import {
+  isHiveProcessing,
+  pushHiveToCliDisplay,
+} from '../../services/hive/HiveBridge.js';
 import { readJsonFile, writeJsonFile } from '../../services/hive/HiveStore.js';
 import type { HiveHubHandle } from '../../services/hive/HiveHub.js';
-import type { TunnelHandle } from '../../services/hive/HiveTunnel.js';
+import { HiveExposure } from '../../services/hive/HiveExposure.js';
+import { label } from '../../services/hive/hiveDirectory.js';
 import type { TrustLevel, HubInfoFile } from '../../services/hive/types.js';
 import { HIVE_HUB_BASE_PORT } from '../../services/hive/types.js';
-import { makeStrongPassphrase } from '../../services/hive/HiveCrypto.js';
-import { discoverLocalHive } from '../../services/hive/hiveShim.js';
+import {
+  makeStrongPassphrase,
+  shortHash,
+} from '../../services/hive/HiveCrypto.js';
+import {
+  discoverLocalHive,
+  formatDiscovery,
+  peekJsonlPending,
+} from '../../services/hive/hiveShim.js';
 
 // -------------------------------------------------------------------
 // Module state + single-instance lock
 // -------------------------------------------------------------------
 
 let activeHub: HiveHubHandle | undefined;
-let activeTunnel: TunnelHandle | undefined;
-/** Base invite URL for the running hive (tunnel or joined). */
-let activeBaseUrl: string | undefined;
+let exposure: HiveExposure | undefined;
+let starting: Promise<void> | undefined;
 
 // Two PID-file locks:
 //  - INSTANCE lock (per instance key): prevents two processes sharing the same
@@ -95,81 +109,98 @@ function composeInvite(baseUrl: string, passphrase: string, token?: string) {
 // Start / join internals (shared with autoconnect)
 // -------------------------------------------------------------------
 
-/**
- * Start the hub (relay + tunnel) WITHOUT joining as a peer. Hosting and
- * participating are separate acts: /hive start serves, /hive join enrolls —
- * the hub machine's session only becomes a peer when it explicitly joins.
- */
-async function startHubOnly(
-  onProgress?: (text: string) => void,
-): Promise<{ inviteLine: string; baseUrl: string }> {
+/** Publish loopback immediately. Never re-open Internet access on launch. */
+function startHubOnly(): Promise<void> {
+  if (starting) return starting;
+  starting = startLocalHub().finally(() => {
+    starting = undefined;
+  });
+  return starting;
+}
+
+async function startLocalHub(): Promise<void> {
   const saved = loadHiveConfig();
-  const passphrase = effectivePassphrase(saved) ?? makeStrongPassphrase();
-  if (!process.env['AUDITARIA_HIVE_PASSPHRASE'] && !saved.passphrase) {
-    saved.passphrase = passphrase;
-  }
-
-  const { startHiveHub } = await import('../../services/hive/HiveHub.js');
-  const { startQuickTunnel } = await import(
-    '../../services/hive/HiveTunnel.js'
+  // The relay belongs to this machine. Hosting from a different project
+  // must never reuse an unrelated remote hive's password or rotate ours.
+  const hostPath = path.join(getHiveHubDir(), 'host.json');
+  const host = readJsonFile<{
+    passphrase?: string;
+    trustPolicy?: typeof saved.trustPolicy;
+    env?: boolean;
+  }>(hostPath);
+  const previous = readJsonFile<{ urlToken: string }>(
+    path.join(getHiveHubDir(), 'hub.json'),
   );
-
-  onProgress?.('Starting hive hub…');
+  const sameHub =
+    !!previous && !!saved.url && urlTokenOf(saved.url) === previous.urlToken;
+  if (saved.url && !sameHub && hasPendingMail())
+    throw new Error(
+      'Drain pending mail before hosting a different hive or use a separate instance.',
+    );
+  const envPass = process.env['AUDITARIA_HIVE_PASSPHRASE'];
+  if (host?.env && !envPass)
+    throw new Error(
+      'Restore AUDITARIA_HIVE_PASSPHRASE before restarting this relay.',
+    );
+  const passphrase =
+    envPass ||
+    host?.passphrase ||
+    (sameHub ? saved.passphrase : undefined) ||
+    makeStrongPassphrase();
+  saved.trustPolicy = host?.trustPolicy ?? saved.trustPolicy ?? 'open';
+  if (!process.env['AUDITARIA_HIVE_PASSPHRASE']) saved.passphrase = passphrase;
+  else delete saved.passphrase;
+  const { startHiveHub } = await import('../../services/hive/HiveHub.js');
   const hub = await startHiveHub({
     passphrase,
     port: saved.hub?.port ?? HIVE_HUB_BASE_PORT,
     trustPolicy: saved.trustPolicy ?? 'open',
-    onLog: (text) => onProgress?.(text),
   });
   activeHub = hub;
-
-  onProgress?.('Opening Cloudflare quick tunnel (this can take ~10s)…');
-  let baseUrl: string;
-  try {
-    const tunnel = await startQuickTunnel(hub.port);
-    activeTunnel = tunnel;
-    baseUrl = `${tunnel.url}/${hub.urlToken}`;
-  } catch (e) {
-    // Tunnel failed (cloudflared missing / port 7844 blocked): keep the hub
-    // usable on the local network and surface the actionable error.
-    activeTunnel = undefined;
-    baseUrl = `http://127.0.0.1:${hub.port}/${hub.urlToken}`;
-    onProgress?.(
-      `Tunnel unavailable — hive reachable on this machine only (loopback).\n${e instanceof Error ? e.message : String(e)}`,
-    );
-  }
-  activeBaseUrl = baseUrl;
-
-  // Machine-local discovery file: peers on THIS machine read it to re-point
-  // automatically when the quick-tunnel hostname rotates (hub restart).
-  try {
+  writeJsonFile(hostPath, {
+    passphrase: saved.passphrase,
+    trustPolicy: saved.trustPolicy,
+    env: !!envPass,
+  });
+  const loopbackUrl = 'http://127.0.0.1:' + hub.port + '/' + hub.urlToken;
+  const startedAt = Date.now();
+  const publish = (url = loopbackUrl) =>
     writeJsonFile(getHubInfoPath(), {
-      url: baseUrl,
-      loopbackUrl: `http://127.0.0.1:${hub.port}/${hub.urlToken}`,
+      url,
+      loopbackUrl,
       urlToken: hub.urlToken,
       port: hub.port,
       pid: process.pid,
-      startedAt: Date.now(),
+      startedAt,
+      relayFingerprint: hub.hubFingerprint,
     } satisfies HubInfoFile);
-  } catch {
-    /* discovery is best-effort */
-  }
-
-  saved.url = baseUrl;
+  saved.url = loopbackUrl;
+  saved.relayFingerprint = hub.hubFingerprint;
   saved.hub = { port: hub.port };
-  // Explicit start re-enables autoconnect (bring the HUB back next launch).
   saved.autoconnect = true;
-  // Hosting ≠ participating: an undefined joined flag would be grandfathered
-  // as "joined" (pre-split configs), so pin it to false on a fresh hub-only
-  // start. An earlier explicit join stays respected.
-  if (saved.joined === undefined) saved.joined = false;
+  saved.joined ??= false;
   saveHiveConfig(saved);
-
-  const inviteToken = hub.mintInvite('full');
-  return {
-    inviteLine: composeInvite(baseUrl, passphrase, inviteToken),
-    baseUrl,
-  };
+  publish();
+  exposure = new HiveExposure(hub, (url, error) => {
+    try {
+      publish(url);
+    } catch {
+      pushHiveToCliDisplay({
+        type: 'error',
+        text: 'Could not update Hive discovery. Check local storage.',
+      });
+    }
+    if (error)
+      pushHiveToCliDisplay({
+        type: 'error',
+        text: 'Hive is local only. ' + error,
+      });
+    if (url)
+      pushHiveToCliDisplay({
+        type: 'info',
+        text: 'Public Hive route verified. Run /hive invite for a single-use consult invite, or /hive invite --full for a trusted machine. Use /hive unexpose to disconnect remote peers.',
+      });
+  });
 }
 
 /**
@@ -188,10 +219,22 @@ async function joinHive(
     passphrase: string;
     inviteToken?: string;
     persistPassphrase?: boolean;
+    relayFingerprint?: string;
   },
-  extras?: { nickname?: string; description?: string },
+  extras?: {
+    nickname?: string;
+    description?: string;
+    project?: string;
+    role?: string;
+  },
 ): Promise<HiveService> {
   const saved = loadHiveConfig();
+  const sameRelay =
+    saved.url && urlTokenOf(saved.url) === urlTokenOf(invite.url);
+  if (!sameRelay && invite.passphrase !== effectivePassphrase(saved))
+    delete saved.relayFingerprint;
+  if (invite.relayFingerprint && !saved.relayFingerprint)
+    saved.relayFingerprint = invite.relayFingerprint;
   saved.url = invite.url;
   if (
     !process.env['AUDITARIA_HIVE_PASSPHRASE'] &&
@@ -201,6 +244,8 @@ async function joinHive(
   } else {
     delete saved.passphrase;
   }
+  if (extras?.project) saved.project = label(extras.project);
+  if (extras?.role) saved.role = label(extras.role);
   if (extras?.nickname) saved.nickname = extras.nickname;
   if (extras?.description) saved.selfDescription = extras.description;
   // Connecting (explicitly, or via autoconnect which only runs when already
@@ -208,9 +253,9 @@ async function joinHive(
   saved.autoconnect = true;
   saved.joined = true; // participation is explicit — set by join, not by start
   if (!activeHub) delete saved.hub; // hosting elsewhere → plain peer now
-  saveHiveConfig(saved);
-
+  // Persist the candidate only after successful authentication.
   const service = new HiveService(config, {
+    candidate: saved,
     url: invite.url,
     passphrase: invite.passphrase,
     inviteToken: invite.inviteToken,
@@ -226,82 +271,200 @@ async function joinHive(
 // Subcommand actions
 // -------------------------------------------------------------------
 
-// Guards the async background start against a double /hive start.
-let hubStartInProgress = false;
+async function startAction(): Promise<SlashCommandActionReturn> {
+  if (activeHub || starting)
+    return msg(
+      'info',
+      'Hive is already hosting or starting. Use /hive join to participate.',
+    );
+  if (getActiveHiveService())
+    return msg('error', 'Leave your current hive before hosting.');
+  if (!acquirePidLock(getHubLockPath()))
+    return msg('error', 'A hub is already running or locked. Use /hive join.');
+  const holder = checkLock();
+  if (holder && holder !== process.pid) {
+    releasePidLock(getHubLockPath());
+    return msg(
+      'error',
+      'Another session holds this identity. Use a separate AUDITARIA_HIVE_INSTANCE.',
+    );
+  }
+  try {
+    await startHubOnly();
+    return msg(
+      'info',
+      'Local Hive is ready. Agents can call hive_join_local. Use /hive join to participate here, or /hive expose to enable remote access.',
+    );
+  } catch (e) {
+    await teardown();
+    releasePidLock(getHubLockPath());
+    return msg(
+      'error',
+      'Could not start Hive: ' + (e instanceof Error ? e.message : String(e)),
+    );
+  }
+}
 
-async function startAction(
-  _context: CommandContext,
-): Promise<void | SlashCommandActionReturn> {
-  if (activeHub) {
-    return msg(
-      'info',
-      'This machine already hosts the hive hub. /hive status shows it; /hive join makes this session a peer.',
-    );
-  }
-  if (hubStartInProgress) {
-    return msg(
-      'info',
-      'A hive start is already in progress — watch for the invite line.',
-    );
-  }
-  if (getActiveHiveService()) {
-    return msg(
-      'info',
-      'This session is already joined to a hive. /hive leave first to host a new one here.',
-    );
-  }
-  // Only one node hosts the relay per machine. No instance lock here:
-  // hosting the hub does NOT make this session a peer (/hive join does).
-  const hubHolder = checkPidLock(getHubLockPath());
-  if (hubHolder && hubHolder !== process.pid) {
-    return msg(
-      'error',
-      `A hive hub is already running on this machine (PID ${hubHolder}).\n` +
-        `Join it as a peer with /hive join (no arguments needed on this machine).`,
-    );
-  }
-  if (!acquirePidLock(getHubLockPath())) {
-    return msg(
-      'error',
-      'Could not acquire the hub lock — another start is in progress.',
-    );
-  }
-  hubStartInProgress = true;
-  const progress = (text: string) =>
-    pushHiveToCliDisplay({ type: 'info', text });
-  // The tunnel takes ~10s (and can hang on locked-down networks) — never
-  // block the UI on it. Progress + the invite line arrive as async info
-  // lines; /hive status shows the state at any time.
-  void (async () => {
-    try {
-      const { inviteLine } = await startHubOnly(progress);
-      pushHiveToCliDisplay({
-        type: 'info',
-        text:
-          `Hive hub is up. This session is NOT a peer yet — run /hive join (no arguments) if it should participate.\n\n` +
-          `Invite (single-use token, full trust, 24h) — works from ANY machine:\n` +
-          `  ${inviteLine}\n\n` +
-          `Paste it in another Auditaria (/hive join …) or into an agent's chat.\n` +
-          `Mint more with /hive invite (add --consult for a gated peer, --mcp for foreign CLI setup).`,
-      });
-    } catch (e) {
-      // Tear the partially-started hub/tunnel down BEFORE freeing the lock,
-      // so there's no window where the lock is free but the port is bound.
-      await teardown();
-      releasePidLock(getHubLockPath());
-      pushHiveToCliDisplay({
-        type: 'error',
-        text: `Failed to start the hive: ${e instanceof Error ? e.message : String(e)}`,
-      });
-    } finally {
-      hubStartInProgress = false;
+// Narrow web/host API. Do not accept arbitrary slash commands or return
+// credentials in the dashboard, including previously minted invites.
+let managing = false;
+export function hiveOverview() {
+  const hub = activeHub;
+  const pid = checkPidLock(getHubLockPath());
+  return {
+    hosting: !!hub,
+    busy: !!starting || managing,
+    elsewhere: !!pid && pid !== process.pid,
+    joined: !!getActiveHiveService(),
+    port: hub?.port,
+    connection: exposure?.url
+      ? 'public'
+      : exposure?.opening
+        ? 'opening'
+        : 'local',
+    error: exposure?.lastError,
+    progress: exposure?.progress,
+    ...hub?.inspect(),
+    activity: hub?.activity.summary(),
+    peers:
+      hub?.listRoster().map(({ card, online, trust, queued, temporary }) => ({
+        id: card.nodeId,
+        nickname: card.nickname,
+        project: card.project,
+        role: card.role,
+        provider: card.provider,
+        machine: card.machine,
+        status: card.status,
+        online,
+        trust,
+        queued,
+        temporary: !!temporary,
+      })) ?? [],
+  };
+}
+
+// Keep message content out of the routine host snapshot.
+export function readHiveActivity(epoch: string, after: number) {
+  if (!activeHub) throw new Error('The Hive host is offline.');
+  return activeHub.activity.read(epoch, after);
+}
+
+export async function controlHive(
+  action: string,
+  id = '',
+  full = false,
+  local = false,
+) {
+  if (managing || starting)
+    throw new Error('Hive is busy. Refresh in a moment.');
+  managing = true;
+  try {
+    if (action === 'start') {
+      const result = await startAction();
+      if (result.type === 'message' && result.messageType === 'error')
+        throw new Error(result.content);
+      return;
     }
-  })();
+    const hub = activeHub;
+    if (!hub)
+      throw new Error(
+        'Open the web console of the Auditaria instance hosting this Hive.',
+      );
+    switch (action) {
+      case 'stop':
+        await stopAction();
+        saveHiveConfig({ ...loadHiveConfig(), autoconnect: false });
+        break;
+      case 'history-mode':
+        if (id !== 'session' && id !== 'saved' && id !== 'off')
+          throw new Error('Unknown history setting.');
+        hub.activity.configure(id);
+        break;
+      case 'clear-history':
+        hub.activity.clear();
+        break;
+      case 'policy': {
+        if (id !== 'open' && id !== 'manual' && id !== 'invite')
+          throw new Error('Unknown local enrollment policy.');
+        const hostPath = path.join(getHiveHubDir(), 'host.json');
+        const host = readJsonFile<Record<string, unknown>>(hostPath);
+        if (!host) throw new Error('Host configuration unavailable.');
+        writeJsonFile(hostPath, { ...host, trustPolicy: id });
+        hub.setLocalPolicy(id);
+        saveHiveConfig({ ...loadHiveConfig(), trustPolicy: id });
+        break;
+      }
+      case 'pause':
+      case 'resume':
+        hub.setPaused(action === 'pause');
+        break;
+      case 'expose':
+        await exposeAction();
+        break;
+      case 'unexpose':
+        await unexposeAction();
+        break;
+      case 'invite': {
+        const pass = effectivePassphrase(loadHiveConfig());
+        const base = local
+          ? 'http://127.0.0.1:' + hub.port + '/' + hub.urlToken
+          : exposure?.url;
+        if (!pass || !base)
+          throw new Error(
+            'Wait for a verified public route or choose local enrollment.',
+          );
+        const token = hub.mintInvite(full ? 'full' : 'consult', local);
+        return {
+          id: shortHash(token, 16),
+          line: composeInvite(base, pass, token),
+        };
+      }
+      case 'revoke':
+        hub.revokeInvite(id);
+        break;
+      case 'trust':
+      case 'untrust':
+      case 'remove':
+        hub.managePeer(action, id);
+        break;
+      default:
+        throw new Error('Unknown Hive control.');
+    }
+  } finally {
+    managing = false;
+  }
+}
+
+async function exposeAction(): Promise<SlashCommandActionReturn> {
+  if (!exposure) return msg('error', 'Run /hive start on the host first.');
+  if (exposure.url) return msg('info', 'Already exposed. Use /hive invite.');
+  if (exposure.opening) return msg('info', 'Verifying the public route.');
+  void exposure.open();
   return msg(
     'info',
-    'Starting the hive hub in the background — the invite line will appear here when the tunnel is ready (~10s).\n' +
-      'Note: /hive start only HOSTS the hub. Run /hive join afterwards if this session should also participate as a peer.',
+    'Opening and verifying a temporary Hive tunnel. Local peers stay connected.',
   );
+}
+
+async function pauseAction(pause: boolean) {
+  try {
+    await controlHive(pause ? 'pause' : 'resume');
+    return msg(
+      'info',
+      pause
+        ? 'Relay paused. Mail queues and leases still expire. Running jobs continue.'
+        : 'Relay resumed.',
+    );
+  } catch (e) {
+    return msg('error', e instanceof Error ? e.message : String(e));
+  }
+}
+
+async function unexposeAction(): Promise<SlashCommandActionReturn> {
+  if (!exposure)
+    return msg('error', 'Run /hive unexpose on the hosting session.');
+  exposure.close();
+  return msg('info', 'Hive is local only. Remote connections closed.');
 }
 
 async function joinAction(
@@ -313,11 +476,24 @@ async function joinAction(
   return joinWithConfig(config, args);
 }
 
+function hasPendingMail() {
+  return ['outbox.jsonl', 'inbox.jsonl', 'dlq.jsonl'].some(
+    (file) => peekJsonlPending(path.join(getHiveInstanceDir(), file)).count > 0,
+  );
+}
+
 async function joinWithConfig(
   config: Config,
   args: string,
-  extras?: { nickname?: string; description?: string },
+  extras?: {
+    nickname?: string;
+    description?: string;
+    project?: string;
+    role?: string;
+    hive?: string;
+  },
 ): Promise<SlashCommandActionReturn> {
+  if (starting) await starting;
   const saved = loadHiveConfig();
   const savedPass = effectivePassphrase(saved);
   let invite:
@@ -330,7 +506,10 @@ async function joinWithConfig(
   // /hive start on this machine (start hosts, join participates). Prefers
   // the loopback address when the URL points at this machine's own hub.
   if (!invite && !args.trim()) {
-    if (saved.url && savedPass) {
+    if (extras?.hive) {
+      invite = discoverLocalHive(undefined, undefined, extras.hive);
+      if (!invite) return msg('error', formatDiscovery());
+    } else if (saved.url && savedPass) {
       invite = { url: preferLocalUrl(saved.url), passphrase: savedPass };
     } else {
       invite = discoverLocalHive();
@@ -350,7 +529,7 @@ async function joinWithConfig(
       .trim()
       .replace(/^\/hive\s+join\s+/i, '')
       .replace(/\/+$/, '');
-    if (/^https?:\/\/\S+$/i.test(bare) && !bare.includes('#')) {
+    if (hiveAddress(bare)) {
       invite = { url: bare, passphrase: savedPass };
     }
   }
@@ -363,6 +542,24 @@ async function joinWithConfig(
           : ''),
     );
   }
+  if (
+    activeHub &&
+    (urlTokenOf(invite.url) !== activeHub.urlToken ||
+      invite.passphrase !== savedPass)
+  )
+    return msg(
+      'error',
+      'This session hosts a different hive. Join from another instance.',
+    );
+  if (
+    saved.url &&
+    urlTokenOf(saved.url) !== urlTokenOf(invite.url) &&
+    hasPendingMail()
+  )
+    return msg(
+      'error',
+      'Pending mail belongs to another hive. Use a separate instance or drain the queues first.',
+    );
   const samePass = !!savedPass && invite.passphrase === savedPass;
   let active = getActiveHiveService();
   // A failed first enrollment has no pinned membership to preserve. Let the
@@ -370,7 +567,7 @@ async function joinWithConfig(
   if (
     active &&
     !activeHub &&
-    !saved.relayFingerprint &&
+    (!saved.relayFingerprint || active.getConnectionState() === 'stopped') &&
     active.getConnectionState() !== 'online'
   ) {
     await active.stop();
@@ -387,10 +584,15 @@ async function joinWithConfig(
     if (activeHub) {
       return msg(
         'info',
-        `Already hosting AND joined — peers join this hive at ${activeBaseUrl ?? '(unknown)'}. ` +
+        'Already hosting and joined. ' +
           'Use /hive invite to mint invites, or /hive leave first to join a different hive.',
       );
     }
+    if (isHiveProcessing())
+      return msg(
+        'error',
+        'Wait for the current Hive turn to finish before changing its connection.',
+      );
     // Same passphrase → same hive at a new address (hub restart rotated the
     // tunnel URL). Re-point in place: swap the connection but keep the
     // instance lock, identity, trust, queues AND the relay-fingerprint pin —
@@ -398,8 +600,9 @@ async function joinWithConfig(
     await active.stop().catch(() => {});
     setActiveHiveService(undefined);
     try {
+      invite.url = preferLocalUrl(invite.url);
       const service = await joinHive(config, invite, extras);
-      activeBaseUrl = invite.url;
+
       return msg(
         'info',
         `Hive address updated — reconnecting to ${invite.url} as "${service.getNickname()}" (identity and queues kept).`,
@@ -420,23 +623,9 @@ async function joinWithConfig(
     );
   }
   try {
-    // Pin handling: a DIFFERENT passphrase means a different (or rebuilt)
-    // hive — clear any pin left from before so we TOFU the relay THIS invite
-    // points to (the invite's passphrase is the primary auth; this is why
-    // joining a reset/rebuilt hive doesn't fail with "relay key changed").
-    // The SAME passphrase means the same hive at a possibly-new address —
-    // KEEP the pin so the relay key is verified. Autoconnect reconnects
-    // always verify the pin to catch a mid-session relay swap.
-    if (!samePass || invite.relayFingerprint) {
-      const cfg = loadHiveConfig();
-      delete cfg.relayFingerprint;
-      if (invite.relayFingerprint)
-        cfg.relayFingerprint = invite.relayFingerprint;
-      saveHiveConfig(cfg);
-    }
     invite.url = preferLocalUrl(invite.url);
     const service = await joinHive(config, invite, extras);
-    activeBaseUrl = invite.url;
+
     return msg(
       'info',
       `Joining the hive at ${invite.url} — connection runs in the background.\n` +
@@ -468,23 +657,47 @@ async function inviteAction(
   }
   const wantsConsult = /(^|\s)--consult(\s|$)/.test(args);
   const wantsMcp = /(^|\s)--mcp(\s|$)/.test(args);
-  const trust: TrustLevel = wantsConsult || wantsMcp ? 'consult' : 'full';
+  const local = /(^|\s)--local(\s|$)/.test(args);
+  const full = /(^|\s)--full(\s|$)/.test(args);
+  const trust: TrustLevel =
+    wantsConsult || wantsMcp || !full ? 'consult' : 'full';
 
   const saved = loadHiveConfig();
   const passphrase = effectivePassphrase(saved);
-  const baseUrl = activeBaseUrl ?? saved.url;
+  const info = readJsonFile<HubInfoFile>(getHubInfoPath());
+  const matching =
+    !!info?.urlToken && !!saved.url && urlTokenOf(saved.url) === info.urlToken;
+  const baseUrl = activeHub
+    ? local
+      ? saved.url
+      : exposure?.url
+    : matching
+      ? local
+        ? info?.loopbackUrl
+        : info?.url
+      : saved.url;
+  if (!baseUrl || (!local && !/^https:|^wss:/.test(baseUrl)))
+    return msg(
+      'error',
+      'No public Hive route. Run /hive expose on the host, or use hive_join_local here.',
+    );
+  if (local && !matching)
+    return msg('error', 'Run /hive invite --local on the hub machine.');
   if (!passphrase || !baseUrl) {
     return msg('error', 'Hive credentials not available — re-join the hive.');
   }
 
   let token: string;
   if (activeHub) {
-    token = activeHub.mintInvite(trust);
+    token = activeHub.mintInvite(trust, local);
   } else if (!service) {
     return msg('error', 'The hive is not running.');
   } else {
     try {
-      const res = await serviceAdmin(service, 'invite', { trust });
+      const res = await serviceAdmin(service, 'invite', {
+        trust,
+        localOnly: local,
+      });
       token = String(res['token'] ?? '');
       if (!token)
         return msg('error', 'The relay did not return an invite token.');
@@ -498,6 +711,7 @@ async function inviteAction(
 
   const inviteLine = composeInvite(baseUrl, passphrase, token);
   let content =
+    (local ? 'Same machine only. ' : 'Remote. ') +
     `Invite (single-use, ${trust === 'full' ? 'full trust' : 'consult — state-changing tools gated'}, 24h):\n` +
     `  ${inviteLine}`;
   if (wantsMcp) {
@@ -514,8 +728,7 @@ async function inviteAction(
       `     Credentials persist per project directory (each directory = its own hive peer;\n` +
       `     future sessions reconnect automatically).\n` +
       `  Note: an agent session already running when the MCP server is added must be RESTARTED\n` +
-      `  to see the hive tools. Agents already bridged to an Auditaria node (auditaria-tools)\n` +
-      `  speak AS that node — the shim is what gives them their own identity + inbox + watcher.\n` +
+      `  to see the hive tools. The HTTP /mcp bridge also gives each caller its own inbox.\n` +
       `  One-shot hook nudge ("you have mail"): node <auditaria>/bundle/hive-mcp.js --check`;
   }
   return msg('info', content);
@@ -525,7 +738,7 @@ async function inviteAction(
 async function serviceAdmin(
   service: HiveService,
   op: 'trust' | 'untrust' | 'remove' | 'invite',
-  fields: { nickname?: string; trust?: TrustLevel } = {},
+  fields: { nickname?: string; trust?: TrustLevel; localOnly?: boolean } = {},
 ): Promise<Record<string, unknown>> {
   return service.admin(op, fields);
 }
@@ -533,62 +746,46 @@ async function serviceAdmin(
 async function statusAction(): Promise<void | SlashCommandActionReturn> {
   const service = getActiveHiveService();
   const saved = loadHiveConfig();
-  if (!service && activeHub) {
-    // Hub-only: hosting without participating.
+  const hubLine = activeHub
+    ? 'Hub on 127.0.0.1:' +
+      activeHub.port +
+      (activeHub.inspect().paused ? ' (paused)' : '') +
+      ' · ' +
+      (exposure?.url
+        ? 'public route verified, use /hive invite'
+        : exposure?.opening
+          ? (exposure.progress ?? 'opening tunnel')
+          : 'local only') +
+      '\n'
+    : '';
+  if (!service) {
+    if (!activeHub) return msg('info', 'Hive is stopped. ' + formatDiscovery());
     const roster = activeHub.listRoster();
-    const online = roster.filter((e) => e.online).length;
-    const pass = effectivePassphrase(saved);
-    const peerLines =
-      roster.length === 0
-        ? '  (no peers enrolled yet)'
-        : roster
-            .map(
-              (e) =>
-                `  - ${e.card.nickname} [${e.online ? 'online' : 'offline'}, trust=${e.trust}, queued=${e.queued}]`,
-            )
-            .join('\n');
     return msg(
       'info',
-      `Hub: running locally on port ${activeHub.port}${activeTunnel ? ` behind ${activeTunnel.url}` : ' (no tunnel — LAN only)'}\n` +
-        `This session is NOT a peer (hub only) — /hive join to participate.\n` +
-        (activeBaseUrl && pass
-          ? `Current invite (re-share after a restart — the URL changes each time):\n  ${composeInvite(activeBaseUrl, pass)}\n`
-          : '') +
-        `Peers: ${online}/${roster.length} online\n${peerLines}`,
+      hubLine +
+        'Hosting only. Use /hive join to participate.\n' +
+        roster
+          .map(({ card, online, trust, queued }) =>
+            [
+              card.nickname,
+              card.project,
+              card.role,
+              online ? 'online' : 'offline',
+              trust,
+              queued + ' queued',
+            ]
+              .filter(Boolean)
+              .join(' · '),
+          )
+          .join('\n'),
     );
   }
-  if (!service) {
-    let text = 'Hive: not running.';
-    if (saved.url) {
-      text += `\nSaved hive: ${saved.url} (autoconnect ${saved.autoconnect === false ? 'off' : 'on'})`;
-      text += saved.hub
-        ? '\nThis machine hosts the hub — /hive start brings it back (new tunnel URL; peers re-join with /hive invite).'
-        : '\nRejoin with /hive join <invite> or restart Auditaria (autoconnect).';
-    } else {
-      text += '\nStart one with /hive start, or join with /hive join <invite>.';
-    }
-    return msg('info', text);
-  }
   const roster = await service.status({});
-  const hubLine = activeHub
-    ? `Hub: running locally on port ${activeHub.port}${activeTunnel ? ` behind ${activeTunnel.url}` : ' (no tunnel — LAN only)'}\n`
-    : '';
-  // Surface a paste-ready invite when we host the hub — the tunnel URL changes
-  // on every restart, so this is the easy way to (re)share the current address.
-  let inviteLine = '';
-  if (activeHub && activeBaseUrl) {
-    const pass = effectivePassphrase(saved);
-    if (pass) {
-      inviteLine =
-        `Current invite (re-share after a restart — the URL changes each time):\n` +
-        `  ${composeInvite(activeBaseUrl, pass)}\n` +
-        `  (a brand-new peer under an invite/manual policy needs a token: /hive invite)\n`;
-    }
-  }
   // AUDITARIA_HIVE_FEATURE: surface delivery posture + unread for the human.
   const deliveryMode = service.getDeliveryMode();
   const modeLine = `Mode: ${saved.mode ?? 'main'} | delivery: ${deliveryMode} (${service.getUnreadCount()} unread) | trust policy: ${saved.trustPolicy ?? 'open'}\n`;
-  return msg('info', hubLine + inviteLine + modeLine + roster);
+  return msg('info', hubLine + modeLine + roster);
 }
 
 async function sendAction(
@@ -656,9 +853,9 @@ async function modeAction(
         '  approve — each inbound message waits for /hive deliver',
     );
   }
-  const saved = loadHiveConfig();
-  saved.mode = value;
-  saveHiveConfig(saved);
+  const service = getActiveHiveService();
+  if (service) service.setApprovalMode(value);
+  else saveHiveConfig({ ...loadHiveConfig(), mode: value });
   return msg('info', `Hive delivery mode set to "${value}".`);
 }
 
@@ -743,7 +940,7 @@ function makeTrustAction(op: 'trust' | 'untrust' | 'remove') {
             : `${nickname}'s key is now blocked — it can't reconnect with that identity.\n` +
               `IMPORTANT: this does NOT revoke the passphrase. Under the default 'open' policy a machine that still holds the ` +
               `hive passphrase can re-enroll with a fresh key. To fully lock out a lost/compromised machine, rotate the ` +
-              `passphrase (change AUDITARIA_HIVE_PASSPHRASE or ~/.auditaria/hive.json on the hub and re-invite your machines).`;
+              `passphrase (set AUDITARIA_HIVE_PASSPHRASE on the hub and re-invite your machines).`;
       return msg('info', text);
     } catch (e) {
       return msg('error', e instanceof Error ? e.message : String(e));
@@ -754,20 +951,25 @@ function makeTrustAction(op: 'trust' | 'untrust' | 'remove') {
 async function leaveAction(): Promise<void | SlashCommandActionReturn> {
   const service = getActiveHiveService();
   if (!service && !activeHub) return msg('info', 'The hive is not running.');
-  await teardown();
+  if (service) {
+    await service.stop();
+    setActiveHiveService(undefined);
+  }
   const saved = loadHiveConfig();
-  saved.autoconnect = false;
+  saved.autoconnect = !!activeHub;
   saved.joined = false;
   saveHiveConfig(saved);
   releaseFileLock();
   return msg(
     'info',
-    'Left the hive (autoconnect disabled). Identity and queues are kept — /hive join or /hive start reconnects.',
+    activeHub
+      ? 'Left as a peer. Hub still running. /hive stop shuts it down.'
+      : 'Left the hive (autoconnect disabled). Identity and queues are kept — /hive join or /hive start reconnects.',
   );
 }
 
 async function stopAction(): Promise<void | SlashCommandActionReturn> {
-  if (!getActiveHiveService() && !activeHub) {
+  if (!getActiveHiveService() && !activeHub && !starting) {
     return msg('info', 'The hive is not running.');
   }
   await teardown();
@@ -784,6 +986,7 @@ function purgeInstanceQueues(): void {
   for (const f of [
     'inbox.jsonl',
     'outbox.jsonl',
+    'failed-sends.jsonl',
     'dlq.jsonl',
     'seen.jsonl',
     'processed.jsonl',
@@ -823,6 +1026,14 @@ async function resetAction(
         'Then /hive start to create the brand-new hive.',
     );
   }
+  if (
+    (checkLock() ?? process.pid) !== process.pid ||
+    (checkPidLock(getHubLockPath()) ?? process.pid) !== process.pid
+  )
+    return msg(
+      'error',
+      'Another session is using this hive. Reset from the host after stopping other sessions.',
+    );
   // Stop everything and release both locks.
   await teardown();
   releasePidLock(getHubLockPath());
@@ -880,41 +1091,40 @@ async function objectsAction(): Promise<void | SlashCommandActionReturn> {
 }
 
 async function teardown(): Promise<void> {
+  await starting?.catch(() => {});
   const service = getActiveHiveService();
   if (service) {
     await service.stop().catch(() => {});
     setActiveHiveService(undefined);
   }
-  if (activeTunnel) {
-    try {
-      activeTunnel.stop();
-    } catch {
-      /* ignore */
-    }
-    activeTunnel = undefined;
-  }
+  exposure?.close();
+  exposure = undefined;
   if (activeHub) {
     await activeHub.close().catch(() => {});
     activeHub = undefined;
+    try {
+      fs.rmSync(getHubInfoPath(), { force: true });
+    } catch {
+      /* best effort */
+    }
     // We hosted the relay — free the machine-wide hub lock so another node
     // can host next (no-op if we didn't hold it).
     releasePidLock(getHubLockPath());
   }
-  activeBaseUrl = undefined;
 }
 
 async function defaultAction(
   _context: CommandContext,
   _args: string,
 ): Promise<void | SlashCommandActionReturn> {
-  const running = !!getActiveHiveService();
+  const running = !!getActiveHiveService() || !!activeHub;
   return msg(
     'info',
     'Auditaria Hive — hands-free messaging between your own agent instances\n\n' +
       'Usage:\n' +
-      '  /hive start                     Host a hub on this machine (+ quick tunnel) — hub only, does NOT join\n' +
+      '  /hive start                     Host a local hub (no tunnel)\n  /hive expose | unexpose          Open or close remote access\n' +
       '  /hive join [invite]             Join as a peer (no arguments = the saved/local hive)\n' +
-      '  /hive invite [--consult] [--mcp]  Mint a single-use invite (default: full trust)\n' +
+      '  /hive invite [--full|--mcp|--local] Mint an invite (default consult)\n' +
       '  /hive status                    Roster, queues, connection state\n' +
       '  /hive send <nick|*> <message>   Message a peer; * = hive-wide chat\n' +
       '  /hive objects                   List shared hive objects (resources, checklists, roadmaps)\n' +
@@ -940,38 +1150,46 @@ async function defaultAction(
 /** Register before joining so the agent can enroll its own Auditaria node. */
 export function initializeHiveConnector(config: Config): void {
   let connecting = false;
-  registerHiveConnector(async (params) => {
-    if (connecting)
-      throw new Error(
-        'A Hive join is already in progress. Check hive_status shortly.',
-      );
-    connecting = true;
-    try {
-      const active = getActiveHiveService();
-      if (
-        active &&
-        !params.invite &&
-        active.getConnectionState() !== 'stopped'
-      ) {
-        return await active.connect(params);
+  registerHiveConnector(
+    async (params) => {
+      if (connecting)
+        throw new Error(
+          'A Hive join is already in progress. Check hive_status shortly.',
+        );
+      connecting = true;
+      try {
+        const active = getActiveHiveService();
+        if (
+          active &&
+          !params.invite &&
+          !params.hive &&
+          active.getConnectionState() !== 'stopped'
+        ) {
+          return await active.connect(params);
+        }
+        const result = await joinWithConfig(
+          config,
+          params.invite ?? '',
+          params,
+        );
+        if (result.type === 'message' && result.messageType === 'error') {
+          throw new Error(result.content);
+        }
+        const service = getActiveHiveService();
+        if (!service)
+          throw new Error('Hive join did not start. Check /hive status.');
+        return await service.connect({});
+      } finally {
+        connecting = false;
       }
-      const result = await joinWithConfig(config, params.invite ?? '', params);
-      if (result.type === 'message' && result.messageType === 'error') {
-        throw new Error(result.content);
-      }
-      const service = getActiveHiveService();
-      if (!service)
-        throw new Error('Hive join did not start. Check /hive status.');
-      return await service.connect({});
-    } finally {
-      connecting = false;
-    }
-  });
+    },
+    () => formatDiscovery(),
+  );
 }
 
 /**
  * Reconnects the saved hive on launch (quiet best-effort, like Telegram
- * autostart). Hub machines restart the hub + tunnel; peers just reconnect.
+ * autostart). Hub machines restart locally; peers just reconnect.
  */
 export async function autoConnectHive(config: Config): Promise<void> {
   if (getActiveHiveService()) return;
@@ -996,12 +1214,13 @@ export async function autoConnectHive(config: Config): Promise<void> {
       await startHubOnly();
     }
     if (wantJoin) {
-      const url = preferLocalUrl(saved.url!);
+      const url = preferLocalUrl(
+        gotHubLock ? loadHiveConfig().url! : saved.url!,
+      );
       await joinHive(config, { url, passphrase });
-      activeBaseUrl = saved.url;
     }
   } catch {
-    // startHubOnly assigns activeHub/activeTunnel before fully up — tear the
+    // startHubOnly assigns activeHub before fully up — tear the
     // partial state down (teardown frees the hub lock), then free the
     // instance lock. Otherwise an orphan keeps the port bound.
     await teardown();
@@ -1037,6 +1256,34 @@ export const hiveCommand: SlashCommand = {
       action: startAction,
     },
     {
+      name: 'pause',
+      description: 'Queue new mail and pause relay delivery and object writes',
+      kind: CommandKind.BUILT_IN,
+      autoExecute: true,
+      action: () => pauseAction(true),
+    },
+    {
+      name: 'resume',
+      description: 'Resume relay delivery and object writes',
+      kind: CommandKind.BUILT_IN,
+      autoExecute: true,
+      action: () => pauseAction(false),
+    },
+    {
+      name: 'expose',
+      description: 'Open and verify temporary Internet access',
+      kind: CommandKind.BUILT_IN,
+      autoExecute: true,
+      action: exposeAction,
+    },
+    {
+      name: 'unexpose',
+      description: 'Close Internet access and keep local peers',
+      kind: CommandKind.BUILT_IN,
+      autoExecute: true,
+      action: unexposeAction,
+    },
+    {
       name: 'objects',
       description: 'List shared hive objects (resources, checklists, roadmaps)',
       kind: CommandKind.BUILT_IN,
@@ -1054,7 +1301,7 @@ export const hiveCommand: SlashCommand = {
     {
       name: 'invite',
       description:
-        'Mint a single-use invite. Usage: /hive invite [--consult] [--mcp]',
+        'Mint a single-use invite. Usage: /hive invite [--full|--consult|--mcp|--local]',
       kind: CommandKind.BUILT_IN,
       autoExecute: false,
       action: inviteAction,

@@ -36,6 +36,7 @@ import {
 } from './config.js';
 import { Broadcaster } from './core/broadcaster.js';
 import { ClientRegistry } from './core/clientRegistry.js';
+import { createHiveRouter } from './http/hiveRoutes.js';
 import { WebHttpServer, isLoopbackHost } from './core/httpServer.js';
 import { InboundRouter } from './core/inboundRouter.js';
 import type { WebFeature } from './core/webFeature.js';
@@ -209,6 +210,9 @@ export class WebInterfaceService extends EventEmitter<WebInterfaceEventMap> {
 
     try {
       http.mount(createHealthRouter(() => clients.size));
+      // WEB_INTERFACE_FEATURE: never mount host controls on a LAN bind.
+      if (isLoopbackHost(target.host))
+        http.mount('/api/hive', createHiveRouter());
       http.mount(createPreviewFileRouter(logger));
 
       const ctx: WebFeatureContext = {

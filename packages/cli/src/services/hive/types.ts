@@ -134,6 +134,8 @@ export interface HiveEnvelope {
 export type PeerStatus = 'idle' | 'in-turn' | 'waiting-on-user' | 'offline';
 
 export interface AgentCard {
+  project?: string;
+  role?: string;
   nodeId: string;
   /** Generated words by default; the AI or the user may override. */
   nickname: string;
@@ -162,6 +164,7 @@ export interface AgentCard {
 }
 
 export interface RosterEntry {
+  temporary?: boolean;
   card: AgentCard;
   trust: TrustLevel;
   online: boolean;
@@ -202,6 +205,7 @@ export interface AuthMsg {
   clientChallenge: string;
   card: AgentCard;
   /** Single-use enrollment token minted by /hive invite (embeds trust). */
+  temporary?: boolean;
   inviteToken?: string;
 }
 
@@ -318,6 +322,7 @@ export interface RosterMsg {
  * 'invite' mints a single-use enrollment token with an embedded trust level.
  */
 export interface AdminMsg {
+  localOnly?: boolean;
   t: 'admin';
   ref: string;
   op: 'trust' | 'untrust' | 'remove' | 'invite';
@@ -394,6 +399,8 @@ export type HubToClientMsg =
 // -------------------------------------------------------------------
 
 export interface HiveNodeConfig {
+  project?: string;
+  role?: string;
   /** Base invite URL (https://…/<token>), without the /ws suffix. */
   url?: string;
   /** Pinned relay key fingerprint (TOFU on first join, verified thereafter). */
@@ -441,6 +448,7 @@ export interface HiveNodeConfig {
  * address (token-matched, then fully re-authenticated) with no human action.
  */
 export interface HubInfoFile {
+  relayFingerprint?: string;
   /** Public base invite URL — the current tunnel (or loopback fallback). */
   url: string;
   /** http://127.0.0.1:<port>/<token> — preferred for same-machine peers. */

@@ -12,10 +12,8 @@
 //     ──(receiver acks AFTER local fsync)──▶ receiver disk inbox
 //     ──(model turn consumes / hive_check drains)──▶ processed
 //
-// Deliberately NOT Maildir: atomic renames are the documented
-// Windows-antivirus failure mode (cc2cc field notes). Everything here is
-// append-only JSONL + fsync; compaction happens by truncate-and-reappend at
-// load time (no renames anywhere).
+// Append and fsync on the hot path. Replace snapshots only after a complete
+// write, so a crash during startup compaction cannot truncate the live log.
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -25,6 +23,19 @@ const FILE_MODE = 0o600;
 
 function ensureDir(filePath: string): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
+}
+
+function replaceFile(filePath: string, contents: string): void {
+  ensureDir(filePath);
+  const temp = filePath + '.' + process.pid + '.tmp';
+  const fd = fs.openSync(temp, 'w', FILE_MODE);
+  try {
+    fs.writeFileSync(fd, contents, 'utf8');
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(temp, filePath);
 }
 
 interface EnqLine<T> {
@@ -56,12 +67,7 @@ export class JsonlQueueStore<T> {
   load(): void {
     ensureDir(this.filePath);
     if (fs.existsSync(this.filePath)) {
-      let raw = '';
-      try {
-        raw = fs.readFileSync(this.filePath, 'utf-8');
-      } catch {
-        raw = '';
-      }
+      const raw = fs.readFileSync(this.filePath, 'utf-8');
       for (const line of raw.split('\n')) {
         const trimmed = line.trim();
         if (!trimmed) continue;
@@ -84,7 +90,7 @@ export class JsonlQueueStore<T> {
     this.compact();
   }
 
-  /** Rewrite the file with only pending entries. Truncate + append, no renames. */
+  /** Rewrite the file with only pending entries. Keep the original until replacement succeeds. */
   private compact(): void {
     this.closeFd();
     ensureDir(this.filePath);
@@ -92,10 +98,7 @@ export class JsonlQueueStore<T> {
       .sort((a, b) => a[0] - b[0])
       .map(([seq, v]) => JSON.stringify({ op: 'enq', seq, v }) + '\n')
       .join('');
-    fs.writeFileSync(this.filePath, lines, {
-      encoding: 'utf-8',
-      mode: FILE_MODE,
-    });
+    replaceFile(this.filePath, lines);
     this.fd = fs.openSync(this.filePath, 'a', FILE_MODE);
   }
 
@@ -109,14 +112,8 @@ export class JsonlQueueStore<T> {
 
   private appendLine(line: object, fsync: boolean): void {
     const fd = this.ensureFd();
-    fs.writeSync(fd, JSON.stringify(line) + '\n');
-    if (fsync) {
-      try {
-        fs.fsyncSync(fd);
-      } catch {
-        // fsync can fail on exotic filesystems; the append itself succeeded.
-      }
-    }
+    fs.writeFileSync(fd, JSON.stringify(line) + '\n');
+    if (fsync) fs.fsyncSync(fd);
   }
 
   /**
@@ -126,8 +123,8 @@ export class JsonlQueueStore<T> {
    */
   enqueue(value: T, fsync = true): number {
     const seq = this.nextSeq++;
-    this.pending.set(seq, value);
     this.appendLine({ op: 'enq', seq, v: value }, fsync);
+    this.pending.set(seq, value);
     return seq;
   }
 
@@ -136,8 +133,9 @@ export class JsonlQueueStore<T> {
    * crash only causes a redelivery, which dedup absorbs.
    */
   ack(seq: number): void {
-    if (!this.pending.delete(seq)) return;
+    if (!this.pending.has(seq)) return;
     this.appendLine({ op: 'ack', seq }, false);
+    this.pending.delete(seq);
   }
 
   get size(): number {
@@ -152,7 +150,9 @@ export class JsonlQueueStore<T> {
   }
 
   peek(): { seq: number; value: T } | undefined {
-    return this.entries()[0];
+    // Map insertion order matches the monotonically increasing queue seq.
+    const next = this.pending.entries().next();
+    return next.done ? undefined : { seq: next.value[0], value: next.value[1] };
   }
 
   get(seq: number): T | undefined {
@@ -168,6 +168,12 @@ export class JsonlQueueStore<T> {
       }
       this.fd = undefined;
     }
+  }
+
+  discardEmpty(): void {
+    if (this.pending.size) throw new Error('Refusing to discard pending mail');
+    this.closeFd();
+    fs.rmSync(this.filePath, { force: true });
   }
 
   dispose(): void {
@@ -197,12 +203,7 @@ export class SeenStore {
   load(now = Date.now()): void {
     ensureDir(this.filePath);
     if (fs.existsSync(this.filePath)) {
-      let raw = '';
-      try {
-        raw = fs.readFileSync(this.filePath, 'utf-8');
-      } catch {
-        raw = '';
-      }
+      const raw = fs.readFileSync(this.filePath, 'utf-8');
       for (const line of raw.split('\n')) {
         const trimmed = line.trim();
         if (!trimmed) continue;
@@ -227,10 +228,7 @@ export class SeenStore {
     const lines = [...this.seen.entries()]
       .map(([id, ts]) => JSON.stringify({ id, ts }) + '\n')
       .join('');
-    fs.writeFileSync(this.filePath, lines, {
-      encoding: 'utf-8',
-      mode: FILE_MODE,
-    });
+    replaceFile(this.filePath, lines);
     this.fd = fs.openSync(this.filePath, 'a', FILE_MODE);
   }
 
@@ -241,17 +239,14 @@ export class SeenStore {
   /** Durably record an id. fsynced: must happen before the delivered-ack. */
   add(id: string, now = Date.now()): void {
     if (this.seen.has(id)) return;
-    this.seen.set(id, now);
+
     if (this.fd === undefined) {
       ensureDir(this.filePath);
       this.fd = fs.openSync(this.filePath, 'a', FILE_MODE);
     }
-    fs.writeSync(this.fd, JSON.stringify({ id, ts: now }) + '\n');
-    try {
-      fs.fsyncSync(this.fd);
-    } catch {
-      /* fsync best-effort; the append itself succeeded */
-    }
+    fs.writeFileSync(this.fd, JSON.stringify({ id, ts: now }) + '\n');
+    fs.fsyncSync(this.fd);
+    this.seen.set(id, now);
   }
 
   get size(): number {
@@ -289,9 +284,5 @@ export function readJsonFile<T>(filePath: string): T | undefined {
 }
 
 export function writeJsonFile(filePath: string, value: unknown): void {
-  ensureDir(filePath);
-  fs.writeFileSync(filePath, JSON.stringify(value, null, 2), {
-    encoding: 'utf-8',
-    mode: FILE_MODE,
-  });
+  replaceFile(filePath, JSON.stringify(value, null, 2));
 }

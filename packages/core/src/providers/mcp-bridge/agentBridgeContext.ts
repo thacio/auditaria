@@ -20,6 +20,8 @@ export interface BridgeCaller {
 }
 
 export interface AgentBridgeScope {
+  // AUDITARIA_HIVE_FEATURE: only regular work sessions receive their own peer.
+  hivePeer?: import('./hiveMcpBridge.js').ManagedHivePeer;
   project?: AgentWorkspace;
   excluded: ReadonlySet<string>;
   caller: () => BridgeCaller | undefined;

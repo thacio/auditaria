@@ -7,7 +7,7 @@
 // AUDITARIA_HIVE_FEATURE: This entire file is part of the Hive integration.
 //
 // Hive OBJECTS: small shared/private state records living AT THE HUB —
-// checklists, roadmaps, resource claims (the GPU case), notes. Peers create
+// checklists, roadmaps, resource claims, notes. Peers create
 // an object with agent-defined attributes, track a status with observation
 // notes, and read the modification history. Deliberately PULL-only: object
 // changes never generate hive mail (agents announce important transitions
@@ -49,7 +49,7 @@ export interface HiveObjectHistoryEntry {
   ts: number;
   /** nodeId of the peer that made the change. */
   by: string;
-  action: 'create' | 'update' | 'delete';
+  action: 'create' | 'update' | 'delete' | 'acquire' | 'renew' | 'release';
   /** Status AFTER the change, present when it changed. */
   status?: string;
   /** Attribute keys touched by this change. */
@@ -60,6 +60,8 @@ export interface HiveObjectHistoryEntry {
 
 export interface HiveObjectRecord {
   id: string; // obj_<ulid>
+  /** Hub-owned. Never merged from agent-provided attributes. */
+  lease?: { holder: string; token: string; expiresAt: number };
   name: string;
   /** Free-form kind: "resource" | "checklist" | "roadmap" | "note" | … */
   type: string;
@@ -77,7 +79,19 @@ export interface HiveObjectRecord {
 }
 
 export interface HiveObjectOpParams {
-  action: 'create' | 'update' | 'get' | 'list' | 'history' | 'delete';
+  action:
+    | 'create'
+    | 'update'
+    | 'get'
+    | 'list'
+    | 'history'
+    | 'delete'
+    | 'acquire'
+    | 'renew'
+    | 'release';
+  ttl_sec?: number;
+  lease_token?: string;
+  expected_version?: number;
   id?: string;
   name?: string;
   type?: string;
@@ -153,7 +167,111 @@ export function applyObjectOp(
     ? sanitizeInline(String(params.note), MAX_OBJECT_NOTE)
     : undefined;
 
+  const current =
+    params.id && Object.hasOwn(objects, params.id)
+      ? objects[params.id]
+      : undefined;
+  if (
+    (params.action === 'update' || params.action === 'delete') &&
+    current &&
+    canRead(current, ctx.nodeId)
+  ) {
+    if (
+      params.expected_version !== undefined &&
+      current.version !== params.expected_version
+    )
+      return err('Version conflict. Read the current record before retrying.');
+    if (current.lease && current.lease.expiresAt > now)
+      return err(
+        'Object is leased. Release the lease before editing or deleting.',
+      );
+  }
+  const sharedResource = (name: string) =>
+    Object.values(objects).find(
+      (r) =>
+        r.type === 'resource' &&
+        r.visibility === 'shared' &&
+        r.name.toLowerCase() === name.toLowerCase(),
+    );
   switch (params.action) {
+    case 'acquire':
+    case 'renew':
+    case 'release': {
+      if (ctx.trust !== 'full')
+        return err('Resource reservations require a trusted peer');
+      const ttl = params.ttl_sec ?? 900;
+      if (!Number.isInteger(ttl) || ttl < 1 || ttl > 86400)
+        return err('ttl_sec must be 1–86400 seconds');
+      const name = sanitizeInline(String(params.name ?? ''), MAX_OBJECT_NAME);
+      let rec = params.id ? current : sharedResource(name);
+      if (!rec && !params.id && name && params.action === 'acquire') {
+        const created = applyObjectOp(
+          objects,
+          { action: 'create', type: 'resource', name },
+          ctx,
+        );
+        if (!created.ok) return created;
+        rec = created.record;
+      }
+      if (!rec || rec.visibility !== 'shared')
+        return err('Provide a shared object id or a resource name');
+      const active =
+        rec.lease && rec.lease.expiresAt > now ? rec.lease : undefined;
+      if (params.action === 'acquire') {
+        if (active)
+          return err(
+            'Busy: ' +
+              rec.name +
+              ' held by ' +
+              active.holder +
+              ' until ' +
+              new Date(active.expiresAt).toISOString() +
+              '. Contact the holder or retry later.',
+          );
+        if (
+          rec.type === 'resource' &&
+          !rec.lease &&
+          rec.status &&
+          rec.status !== 'available'
+        )
+          return err(
+            'Resource marked ' +
+              rec.status +
+              '. Confirm availability with the owner first.',
+          );
+        rec.lease = {
+          holder: ctx.nodeId,
+          token: makeUlid(),
+          expiresAt: now + ttl * 1000,
+        };
+        if (rec.type === 'resource') rec.status = 'in-use';
+      } else {
+        if (
+          !active ||
+          active.holder !== ctx.nodeId ||
+          active.token !== params.lease_token
+        )
+          return err(
+            'Only the current holder with the matching lease_token can renew or release',
+          );
+        if (params.action === 'renew') active.expiresAt = now + ttl * 1000;
+        else {
+          delete rec.lease;
+          if (rec.type === 'resource') rec.status = 'available';
+        }
+      }
+      rec.version++;
+      rec.updatedAt = now;
+      pushHistory(rec, {
+        v: rec.version,
+        by: ctx.nodeId,
+        ts: now,
+        action: params.action,
+        status: rec.status,
+        note,
+      });
+      return { ok: true, changed: true, record: rec };
+    }
     case 'create': {
       if (ctx.trust !== 'full') {
         return err('not permitted — creating objects requires a trusted peer');
@@ -165,6 +283,14 @@ export function applyObjectOp(
           `object cap reached (${MAX_OBJECTS}) — delete unused objects first`,
         );
       }
+      if (
+        params.type === 'resource' &&
+        params.visibility !== 'private' &&
+        sharedResource(name)
+      )
+        return err(
+          'Shared resource already exists. Use acquire with its name.',
+        );
       const attributes = params.attributes ?? {};
       if (attrBytes(attributes) > MAX_OBJECT_ATTR_BYTES) {
         return err('attributes too large (max 8KB serialized)');
@@ -218,6 +344,17 @@ export function applyObjectOp(
           'not permitted — only the owner renames/retypes an object or changes its visibility',
         );
       }
+      if (
+        structural &&
+        (params.type ?? rec.type) === 'resource' &&
+        (params.visibility ?? rec.visibility) === 'shared'
+      ) {
+        const other = sharedResource(
+          sanitizeInline(String(params.name ?? rec.name), MAX_OBJECT_NAME),
+        );
+        if (other && other.id !== rec.id)
+          return err('Shared resource already exists');
+      }
       const changedKeys: string[] = [];
       let statusChanged = false;
       if (params.attributes) {
@@ -240,6 +377,20 @@ export function applyObjectOp(
       }
       // Validate attributes before changing status: a rejected update must
       // leave the shared record, version and history unchanged.
+      if (
+        rec.lease &&
+        rec.lease.expiresAt <= now &&
+        (params.status !== undefined ||
+          structural ||
+          changedKeys.length ||
+          note)
+      ) {
+        delete rec.lease;
+        if (rec.type === 'resource') {
+          statusChanged = true;
+          rec.status = 'available';
+        }
+      }
       if (params.status !== undefined) {
         const s = sanitizeInline(String(params.status), MAX_OBJECT_STATUS);
         if (s !== rec.status) {
@@ -338,8 +489,22 @@ export function formatObjectLine(
   selfNodeId?: string,
 ): string {
   const owner = nickOf(rec.owner) + (rec.owner === selfNodeId ? ' (you)' : '');
+  const lease = rec.lease;
   const bits = [
-    rec.status ? `status=${rec.status}` : undefined,
+    lease && rec.type !== 'resource' && rec.status
+      ? 'status=' + rec.status
+      : undefined,
+    lease
+      ? lease.expiresAt > Date.now()
+        ? 'held by ' +
+          nickOf(lease.holder) +
+          ' until ' +
+          new Date(lease.expiresAt).toISOString() +
+          (lease.holder === selfNodeId ? ' lease_token=' + lease.token : '')
+        : 'lease expired, available'
+      : rec.status
+        ? `status=${rec.status}`
+        : undefined,
     `v${rec.version}`,
     rec.visibility,
     `owner ${owner}`,
@@ -400,7 +565,7 @@ export function formatObjectOpResult(
     case 'list': {
       const records = res.records ?? [];
       if (records.length === 0) {
-        return 'No hive objects yet. Create one with action="create" (name, type, status, attributes) — e.g. a shared "resource" object for the GPU, or a "checklist".';
+        return 'No hive objects yet. Create one with action="create" (name, type, status, attributes) — e.g. a shared "resource" object, or a "checklist".';
       }
       return (
         `${records.length} hive object(s) — get/history by id, update with a note so peers see why:\n` +

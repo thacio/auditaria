@@ -60,6 +60,7 @@ export interface HiveWireClientOptions {
   /** Card presented at every (re)connect. */
   getCard: () => AgentCard;
   /** Single-use enrollment token; sent only while unenrolled. */
+  temporary?: boolean;
   inviteToken?: string;
   /**
    * Pinned relay fingerprint. Empty on first join — the client pins whatever
@@ -240,7 +241,7 @@ export class HiveWireClient extends EventEmitter {
     this.reconnectAttempt++;
     // Exponential backoff with jitter, capped at 60s (§2.3 network rules).
     const base = Math.min(
-      60_000,
+      this.options.url.startsWith('http://127.0.0.1:') ? 5_000 : 60_000,
       1_000 * 2 ** Math.min(this.reconnectAttempt, 6),
     );
     const delay = base / 2 + Math.floor(Math.random() * (base / 2));
@@ -266,7 +267,11 @@ export class HiveWireClient extends EventEmitter {
     } catch {
       /* discovery is best-effort */
     }
-    return candidates[this.reconnectAttempt % candidates.length];
+    return (
+      candidates.find(
+        (u) => u.startsWith('http://127.0.0.1:') && u !== this.options.url,
+      ) ?? candidates[this.reconnectAttempt % candidates.length]
+    );
   }
 
   private currentUrl = '';
@@ -293,8 +298,10 @@ export class HiveWireClient extends EventEmitter {
     const isCurrent = () =>
       !this.stopped && this.ws === ws && this.generation === generation;
     let authed = false;
+    let timedOut = false;
     const authTimer = setTimeout(() => {
       if (!isCurrent() || authed) return;
+      timedOut = true;
       this.log('hive: connection timed out before authentication completed');
       ws.terminate();
     }, this.options.connectTimeoutMs ?? AUTH_TIMEOUT_MS);
@@ -377,7 +384,7 @@ export class HiveWireClient extends EventEmitter {
       this.scheduleReconnect();
     });
     ws.on('error', (e: Error) => {
-      if (!isCurrent()) return;
+      if (!isCurrent() || timedOut) return;
       this.log(`hive: socket error: ${e.message}`);
       try {
         ws.close();
@@ -457,6 +464,7 @@ export class HiveWireClient extends EventEmitter {
       nodeSig,
       clientChallenge: toB64(clientChallenge),
       card: this.options.getCard(),
+      temporary: this.options.temporary,
       inviteToken: this.options.inviteToken,
     };
     ws.send(JSON.stringify(auth));
@@ -603,6 +611,8 @@ export class HiveWireClient extends EventEmitter {
       return;
     }
     if (!ev.entry) return;
+    if (ev.entry.card.nodeId === this.options.identity.nodeId)
+      this.trustFromHub = ev.entry.trust;
     const idx = this.rosterCache.findIndex(
       (e) => e.card.nodeId === ev.entry!.card.nodeId,
     );
@@ -656,7 +666,7 @@ export class HiveWireClient extends EventEmitter {
 
   admin(
     op: AdminMsg['op'],
-    fields: Partial<Pick<AdminMsg, 'nickname' | 'trust'>> = {},
+    fields: Partial<Pick<AdminMsg, 'nickname' | 'trust' | 'localOnly'>> = {},
     timeoutMs = 15_000,
   ): Promise<AdminResultMsg> {
     return new Promise<AdminResultMsg>((resolve, reject) => {

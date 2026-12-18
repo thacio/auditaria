@@ -1050,11 +1050,33 @@ export async function main() {
     // AUDITARIA_HIVE_FEATURE_START: Tools can join before a service exists.
     {
       try {
-        const { initializeHiveConnector, autoConnectHive, stopHiveIfRunning } =
-          await import('./ui/commands/hiveCommand.js');
+        const {
+          initializeHiveConnector,
+          autoConnectHive,
+          stopHiveIfRunning,
+          controlHive,
+        } = await import('./ui/commands/hiveCommand.js');
+        const { registerHiveMcpBridge } = await import(
+          '@google/gemini-cli-core'
+        );
+        const { createHivePeers } = await import(
+          './services/hive/hivePeers.js'
+        );
+        const allowStart =
+          process.env['AUDITARIA_HIVE_ALLOW_LOCAL_START'] === '1';
+        registerHiveMcpBridge(() =>
+          createHivePeers(
+            allowStart
+              ? async () => {
+                  await controlHive('start');
+                }
+              : undefined,
+          ),
+        );
         initializeHiveConnector(config);
         if (config.isInteractive()) void autoConnectHive(config);
         registerCleanup(async () => {
+          registerHiveMcpBridge(undefined);
           await stopHiveIfRunning();
         });
       } catch {

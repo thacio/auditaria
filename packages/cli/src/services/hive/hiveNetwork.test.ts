@@ -1,0 +1,366 @@
+/**
+ * @license
+ * Copyright 2026 Thacio
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+// AUDITARIA_HIVE_FEATURE: Real loopback transports only, isolated homes and ephemeral ports.
+import { beforeEach, afterEach, expect, it, vi } from 'vitest';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { EventEmitter } from 'node:events';
+import { randomUUID } from 'node:crypto';
+import { startHiveHub, type HiveHubHandle } from './HiveHub.js';
+import { HiveExposure, probeHive } from './HiveExposure.js';
+import type { TunnelHandle } from './HiveTunnel.js';
+import { createHivePeers } from './hivePeers.js';
+import { writeJsonFile } from './HiveStore.js';
+import {
+  rememberHiveAddress,
+  reconnectUrls,
+  discoverHives,
+  formatDiscovery,
+} from './hiveShim.js';
+import { registerHiveMcpBridge } from '../../../../core/src/providers/mcp-bridge/hiveMcpBridge.js';
+import { ToolExecutorServer } from '../../../../core/src/providers/mcp-bridge/toolExecutorServer.js';
+import type { ToolRegistry } from '../../../../core/src/tools/tool-registry.js';
+
+vi.mock('../../../../core/src/utils/partUtils.js', () => ({
+  partToString: String,
+}));
+vi.mock('../../../../core/src/workflow/structuredOutputTool.js', () => ({}));
+
+let dir: string;
+let hub: HiveHubHandle;
+let server: ToolExecutorServer;
+let port: number;
+const pass = 'network-test-secret';
+const address = () => 'http://127.0.0.1:' + hub.port + '/' + hub.urlToken;
+function publish() {
+  writeJsonFile(
+    path.join(dir, '.auditaria', 'hive', 'instances', 'test', 'config.json'),
+    { url: address(), passphrase: pass, relayFingerprint: hub.hubFingerprint },
+  );
+  writeJsonFile(path.join(dir, '.auditaria', 'hive', 'hub-info.json'), {
+    url: address(),
+    loopbackUrl: address(),
+    urlToken: hub.urlToken,
+    pid: process.pid,
+    relayFingerprint: hub.hubFingerprint,
+  });
+}
+
+beforeEach(async () => {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-network-'));
+  for (const key of ['HOME', 'USERPROFILE']) vi.stubEnv(key, dir);
+  for (const key of ['AUDITARIA_HIVE_PASSPHRASE', 'HIVE_PASS'])
+    vi.stubEnv(key, '');
+  expect(os.homedir()).toBe(dir);
+  hub = await startHiveHub({
+    dataDir: path.join(dir, 'relay'),
+    passphrase: pass,
+    port: 0,
+  });
+  publish();
+  registerHiveMcpBridge(createHivePeers);
+  const registry = {
+    getAllTools: () => [
+      {
+        name: 'hive_connect',
+        constructor: { Bridgeable: true },
+        schema: { name: 'hive_connect' },
+      },
+    ],
+  } as unknown as ToolRegistry;
+  server = new ToolExecutorServer(registry, true);
+  port = await server.start(0);
+});
+afterEach(async () => {
+  server?.stop();
+  registerHiveMcpBridge(undefined);
+  await hub?.close();
+  vi.unstubAllEnvs();
+  if (dir) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+function client(id: string | undefined, scope = '') {
+  return async (name: string, args: Record<string, unknown> = {}) => {
+    const response = await fetch('http://127.0.0.1:' + port + '/mcp' + scope, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name, arguments: args, _meta: { threadId: id } },
+      }),
+    });
+    if (!response.ok) return { isError: true, text: 'HTTP ' + response.status };
+    const reply = (await response.json()) as {
+      result: { isError: boolean; content: Array<{ text: string }> };
+    };
+    return {
+      isError: reply.result.isError,
+      text: reply.result.content[0].text,
+    };
+  };
+}
+
+it('isolates HTTP agents, routes by project and role, and limits managed sessions to work mode', async () => {
+  const lead = client(randomUUID());
+  const marketing = client(randomUUID());
+  const training = client(randomUUID());
+  const release = server.registerAgent('agent-worker', {
+    caller: () => undefined,
+    excluded: new Set(['hive_connect']),
+    hivePeer: {
+      id: 'agent-worker',
+      provider: 'codex',
+      cwd: path.join(dir, 'snail'),
+    },
+  });
+  const worker = client(undefined, '/agent-worker');
+  server.registerAgent('agent-consult', {
+    caller: () => undefined,
+    excluded: new Set(['hive_connect']),
+  });
+  expect(
+    (await client(undefined, '/agent-consult')('hive_join_local')).isError,
+  ).toBe(true);
+  const discovery = await lead('hive_discover');
+  expect(discovery.text).toContain('local hub');
+  expect(discovery.text).not.toContain(pass);
+  expect(discovery.text).not.toContain(hub.urlToken);
+  const joins = await Promise.all([
+    lead('hive_join_local', {
+      nickname: 'lead',
+      project: 'Snail',
+      role: 'director',
+    }),
+    marketing('hive_connect', {
+      nickname: 'ads',
+      project: 'snail',
+      role: 'marketing',
+    }),
+    training('hive_join_local', { nickname: 'trainer', project: 'music' }),
+    worker('hive_join_local', { nickname: 'dev', role: 'engineer' }),
+  ]);
+  for (const join of joins) expect(join.text).toContain('Joined the hive');
+  expect(hub.listRoster().filter((e) => e.online)).toHaveLength(4);
+  const status = await marketing('hive_status', { project: 'snail' });
+  expect(status.text).toContain('role=director');
+  expect(status.text).not.toContain('trainer');
+  expect(
+    (
+      await marketing('hive_send', {
+        to: '@snail/director',
+        body: 'launch date?',
+      })
+    ).text,
+  ).toContain('lead: delivered');
+  await vi.waitFor(async () =>
+    expect((await lead('hive_check')).text).toContain('launch date?'),
+  );
+  expect((await worker('hive_check')).text).not.toContain('launch date?');
+  await lead('hive_send', { to: '#snail', body: 'build ready' });
+  for (const check of [worker, marketing])
+    await vi.waitFor(async () =>
+      expect((await check('hive_check')).text).toContain('build ready'),
+    );
+  expect((await training('hive_check')).text).not.toContain('build ready');
+  const claims = await Promise.all(
+    [training, worker].map((c) =>
+      c('hive_object', { action: 'acquire', name: 'gpu0' }),
+    ),
+  );
+  expect(claims.filter((c) => !c.isError)).toHaveLength(1);
+  expect(claims.find((c) => c.isError)?.text).toContain('Busy');
+  release();
+  expect((await worker('hive_check')).text).toBe('HTTP 404');
+  await vi.waitFor(() =>
+    expect(
+      hub.listRoster().find((e) => e.card.nickname === 'dev'),
+    ).toBeUndefined(),
+  );
+});
+
+it('gives metadata-free callers independent return keys and never guesses an inbox', async () => {
+  const call = client(undefined);
+  expect((await call('hive_check')).isError).toBe(true);
+  const join = await call('hive_join_local', { nickname: 'guest' });
+  const key = /peer_key=([a-f0-9-]+)/.exec(join.text)?.[1];
+  expect(key).toBeTruthy();
+  expect((await call('hive_status', { peer_key: key })).text).toContain(
+    'You are "guest"',
+  );
+});
+
+it('reconnects on a new port and drains spooled mail once, including after sender restart', async () => {
+  const a = client(randomUUID());
+  const b = client(randomUUID());
+  await a('hive_join_local', { nickname: 'source' });
+  await b('hive_join_local', { nickname: 'destination' });
+  await vi.waitFor(async () =>
+    expect((await a('hive_status')).text).toContain('destination'),
+  );
+  await hub.close();
+  await vi.waitFor(async () =>
+    expect((await a('hive_status')).text).not.toContain('Connection: online'),
+  );
+  expect(
+    (await a('hive_send', { to: 'destination', body: 'queued while down' }))
+      .text,
+  ).toContain('spooled');
+  server.stop();
+  port = await server.start(0);
+  hub = await startHiveHub({
+    dataDir: path.join(dir, 'relay'),
+    passphrase: pass,
+    port: 0,
+  });
+  publish();
+  await a('hive_status');
+  await b('hive_status');
+  await vi.waitFor(
+    async () =>
+      expect((await b('hive_check')).text).toContain('queued while down'),
+    { timeout: 12000, interval: 150 },
+  );
+  expect((await b('hive_check')).text).not.toContain('queued while down');
+  expect((await a('hive_status')).text).toContain('Outgoing: 0 pending');
+});
+
+it('checks the public WebSocket before advertising, withdraws on exit, and keeps local peers online', async () => {
+  const proc = Object.assign(new EventEmitter(), {
+    exitCode: null,
+    signalCode: null,
+  });
+  const stop = vi.fn();
+  const changed = vi.fn();
+  const exposure = new HiveExposure(
+    hub,
+    changed,
+    async (p) =>
+      ({ proc, stop, url: 'http://127.0.0.1:' + p }) as unknown as TunnelHandle,
+  );
+  const local = client(randomUUID());
+  await local('hive_join_local', { nickname: 'local' });
+  await exposure.open();
+  expect(changed).toHaveBeenCalledWith(exposure.url);
+  expect(
+    await probeHive(address(), 'wrong', new AbortController().signal),
+  ).toBe(false);
+  proc.emit('exit', 1);
+  expect(exposure.url).toBeUndefined();
+  expect(stop).toHaveBeenCalled();
+  expect((await local('hive_status')).text).toContain('Connection: online');
+});
+
+it('lists distinct saved hives without credentials and groups rotating addresses', () => {
+  for (const [key, url] of [
+    ['old', 'https://old.example/' + hub.urlToken],
+    ['other', 'https://other.example/otherToken'],
+  ]) {
+    writeJsonFile(
+      path.join(dir, '.auditaria', 'hive', 'instances', key, 'config.json'),
+      { url, passphrase: pass },
+    );
+  }
+  expect(discoverHives()).toHaveLength(2);
+  expect(formatDiscovery()).not.toContain('otherToken');
+});
+
+it('shares verified tunnel changes only with local peers pinned to that relay and token', () => {
+  const old = 'https://old.example/token';
+  const next = 'https://fresh.example/token';
+  rememberHiveAddress(next, 'known', dir);
+  expect(reconnectUrls(old, 'known', undefined, dir)).toEqual([next]);
+  expect(reconnectUrls(old, 'other', undefined, dir)).toEqual([]);
+  expect(reconnectUrls(old + '2', 'known', undefined, dir)).toEqual([]);
+  rememberHiveAddress('http://127.0.0.1:1/token', 'known', dir);
+  expect(reconnectUrls(old, 'known', undefined, dir)).toEqual([next]);
+});
+
+it('discards a temporary HTTP worker and retains durable teammates', async () => {
+  const worker = client(randomUUID());
+  const lead = client(randomUUID());
+  await lead('hive_join_local', { nickname: 'durable' });
+  const join = await worker('hive_join_local', {
+    nickname: 'once',
+    temporary: true,
+  });
+  expect(join.isError).toBe(false);
+  expect(
+    hub.listRoster().find((e) => e.card.nickname === 'once')?.temporary,
+  ).toBe(true);
+  await worker('hive_leave');
+  await vi.waitFor(() => expect(hub.listRoster()).toHaveLength(1));
+  expect(
+    fs.readdirSync(path.join(dir, '.auditaria', 'hive', 'workers')),
+  ).toHaveLength(0);
+  expect((await lead('hive_status')).text).not.toContain('once');
+  expect((await lead('hive_start_local')).isError).toBe(true);
+});
+
+it('retries a failed public address once and ignores expiry of the old process', async () => {
+  const procs = [new EventEmitter(), new EventEmitter()];
+  let attempts = 0;
+  const stop = vi.fn();
+  const changed = vi.fn();
+  const exposure = new HiveExposure(
+    hub,
+    changed,
+    async (p) =>
+      ({
+        url: 'http://127.0.0.1:' + p,
+        proc: Object.assign(procs[attempts++], {
+          exitCode: null,
+          signalCode: null,
+        }),
+        stop,
+      }) as unknown as TunnelHandle,
+    async (url, pin, signal, fail) => {
+      if (attempts === 1) {
+        fail?.('DNS resolution');
+        return false;
+      }
+      return probeHive(url, pin, signal);
+    },
+    0,
+  );
+  try {
+    await exposure.open();
+    expect(attempts).toBe(2);
+    expect(stop).toHaveBeenCalledTimes(1);
+    procs[0].emit('exit', 1);
+    expect(exposure.url).toBeTruthy();
+    expect(changed).toHaveBeenCalledTimes(1);
+  } finally {
+    exposure.close();
+  }
+  expect(stop).toHaveBeenCalledTimes(2);
+});
+
+it('only offers local startup when explicitly enabled and ignores extra request arguments', async () => {
+  const start = vi.fn(async () => {});
+  const peers = createHivePeers(start);
+  try {
+    expect(peers.tools.map((t) => t.name)).toContain('hive_start_local');
+    expect(
+      (
+        await peers.execute({
+          tool: 'hive_start_local',
+          params: { public: true, port: 9999 },
+        })
+      ).isError,
+    ).toBe(false);
+    expect(start.mock.calls).toEqual([[]]);
+    expect(peers.tools.map((t) => t.name)).not.toContain('hive_expose');
+  } finally {
+    peers.dispose();
+  }
+});

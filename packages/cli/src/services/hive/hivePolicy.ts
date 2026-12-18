@@ -11,6 +11,33 @@
 //  - invite parsing
 //  - the hard tool-gate decision (§6.1/§7.3)
 
+/** Accept encrypted remote addresses, or plaintext on this machine only. */
+export function hiveAddress(input: string): string | undefined {
+  try {
+    const u = new URL(input);
+    if (
+      u.search ||
+      u.hash ||
+      u.username ||
+      u.password ||
+      /\s/.test(input) ||
+      !/^\/[a-zA-Z0-9_-]+\/*$/.test(u.pathname)
+    )
+      return undefined;
+    if (
+      !['https:', 'wss:'].includes(u.protocol) &&
+      !(
+        ['http:', 'ws:'].includes(u.protocol) &&
+        ['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname)
+      )
+    )
+      return undefined;
+    return u.href.replace(/\/+$/, '');
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Parse an invite: "<url>#<passphrase>[.<inviteToken>]", optionally prefixed
  * with "/hive join". Example:
@@ -27,11 +54,14 @@ export function parseInvite(input: string):
   text = text.replace(/^\/hive\s+join\s+/i, '').trim();
   const hashIdx = text.indexOf('#');
   if (hashIdx <= 0) return undefined;
-  const url = text.slice(0, hashIdx).replace(/\/+$/, '');
+  const url = hiveAddress(text.slice(0, hashIdx));
+  if (!url) return undefined;
   const fragment = text.slice(hashIdx + 1).trim();
   if (!fragment) return undefined;
   const dotIdx = fragment.lastIndexOf('.inv_');
   if (dotIdx >= 0) {
+    if (!dotIdx || !/^inv_[a-zA-Z0-9_-]+$/.test(fragment.slice(dotIdx + 1)))
+      return undefined;
     return {
       url,
       passphrase: fragment.slice(0, dotIdx),
@@ -111,6 +141,8 @@ const GATED_KINDS = new Set<string>(['edit', 'delete', 'move', 'execute']);
 
 /** Named tools additionally gated regardless of their declared kind. */
 const GATED_TOOL_NAMES = new Set([
+  'hive_connect',
+  'hive_object',
   'stagehand_browser',
   'external_agent_session',
   'collaborative_writing',

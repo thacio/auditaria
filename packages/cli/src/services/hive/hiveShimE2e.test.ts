@@ -223,6 +223,34 @@ describe('hive-mcp shim e2e (real hub, real spawns)', () => {
     return c;
   };
 
+  it('retires a headless worker on stdin close or abrupt termination without touching the cwd identity', async () => {
+    const home = path.join(dir, 'worker-home');
+    const cwd = path.join(dir, 'worker-cwd');
+    for (const mode of ['close', 'kill']) {
+      const worker = spawnShim(home, cwd, ['--temporary']);
+      await worker.initialize();
+      const join = await worker.call('hive_connect', {
+        nickname: 'one-shot',
+        invite: inviteUrl + '#' + PASSPHRASE,
+      });
+      expect(join.isError).toBe(false);
+      expect(
+        hub.listRoster().find((e) => e.card.nickname === 'one-shot')?.temporary,
+      ).toBe(true);
+      if (mode === 'close') expect(await worker.closeInput()).toBe(0);
+      else worker.kill();
+      expect(
+        await pollUntil(
+          async () =>
+            !hub.listRoster().some((e) => e.card.nickname === 'one-shot'),
+        ),
+      ).toBe(true);
+      expect(fs.existsSync(path.join(home, '.auditaria', 'hive', 'shim'))).toBe(
+        false,
+      );
+    }
+  }, 60000);
+
   it('wait ignores notices, refreshes presence and releases cancelled or disconnected listeners', async () => {
     const a = spawnShim(
       path.join(dir, 'wait-home-a'),
@@ -628,6 +656,7 @@ describe('hive-mcp shim e2e (real hub, real spawns)', () => {
         url: 'http://127.0.0.1:1/stale',
         passphrase: 'obsolete',
         relayFingerprint: 'sha256:obsolete',
+        autojoin: true,
       }),
     );
 

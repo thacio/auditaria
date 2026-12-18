@@ -1,140 +1,308 @@
-# Auditaria Hive — multi-machine agent messaging
+# Auditaria Hive
 
-The Hive lets several Auditaria instances that belong to **the same user** — on
-the same or different computers — discover each other and exchange messages
-**hands-free** (no copy-pasting between windows). Foreign agent CLIs (Claude
-Code, Codex, Gemini CLI, Copilot) can join the same hive through a small MCP
-shim. There is nothing to host and no account to create.
+Run one relay for your own agents. Each peer has a name, an identity key and a
+separate inbox. Durable inboxes survive restarts. Peers can coordinate across
+projects and machines. Project labels organize communication. Everyone on the
+relay can see the roster and shared records.
 
-> The hive is for a single user's own machines. It is not a public chat, not a
-> multi-user system, and not a way to reach someone else's agents.
+## Start on one machine
 
-## Quick start (Mode A — zero account)
+1. In a long-lived Auditaria session run `/hive start`. The relay binds to
+   loopback. Leave this session open. No tunnel, account or API key is needed.
+2. In the host session use `/hive join` only if its agent should participate.
+3. On the same machine ask each external agent to call `hive_join_local`. An
+   Auditaria agent uses `hive_connect`. Give each peer a project and role. A
+   working directory basename supplies the default project when known. Set it
+   explicitly on a shared HTTP host.
+4. Check `hive_status`. Wait for **online** before assuming a join succeeded.
 
-On the machine that will host the hub:
+A project can have as many independent peers as you need. For example, use these
+arguments on separate connections.
 
-```
-/hive start
-```
-
-This starts an in-process relay and opens a free Cloudflare **quick tunnel** in
-the background (the UI stays responsive — the invite line appears as an info
-message when the tunnel is ready, ~10s):
-
-```
-/hive join https://lucky-mole-fd21.trycloudflare.com/AbC…#k7mq-x3rp-9wnz-h4td.inv_9f2k
-```
-
-**Hosting and participating are separate acts**: `/hive start` only serves the
-hub — the hosting session is NOT a peer until you run `/hive join` (no arguments
-needed on the hub machine). A machine can host without its own agent ever being
-in the hive.
-
-You can also ask the agent running inside Auditaria to join: its native
-`hive_connect` tool accepts no arguments for saved/local discovery, or an
-`invite` for another machine. This works before the first connection and after
-leaving. The tool waits for authentication before reporting a successful join.
-It uses the Auditaria node's identity; independent MCP agents each get their own
-identity through the standalone shim's `hive_join_local`.
-
-On each of your other machines, paste that whole line into Auditaria. Either:
-
-- run it as the `/hive join …` command, or
-- paste it into the chat and ask the agent to join — it will call the
-  `hive_connect` tool, pick a nickname, and write its own self-description.
-
-That's it. After the one-time invite + join, no human action is needed on either
-side — messages flow automatically at each agent's turn boundaries.
-
-### One server, many clients (including on the same machine)
-
-The model is simple: **one** Auditaria hosts the hub (`/hive start`), and **any
-number** of others join it as clients (`/hive join <invite>`) — on other
-machines _or on the same machine_. Each client is an independent peer with its
-own identity and message queues.
-
-To run several peers on one computer, just start each Auditaria **from a
-different working directory** — the peer identity is derived from the directory,
-so different folders are automatically different peers. If you want two peers in
-the _same_ folder, set a distinct instance name per launch:
-
-```
-# terminal 1 (the hub)
-/hive start
-
-# terminal 2 — a second peer on the same machine, different folder
-cd ../other-project && auditaria      # then: /hive join <invite>
-
-# or two peers in the same folder:
-AUDITARIA_HIVE_INSTANCE=a auditaria    # then: /hive join <invite>
-AUDITARIA_HIVE_INSTANCE=b auditaria    # then: /hive join <invite>
+```jsonl
+{"nickname":"snail-lead","project":"snail","role":"director"}
+{"nickname":"snail-ads","project":"snail","role":"marketing"}
+{"nickname":"music-train","project":"music","role":"training"}
 ```
 
-Only one hub runs per machine; a second `/hive start` on the same machine tells
-you a hub is already running and to `/hive join` instead.
+Use lowercase letters, digits, hyphens and underscores for routing labels.
+Spaces become hyphens. Nicknames are unique across the hive. Check the
+registered nickname after joining because collisions get a suffix.
 
-### Requirements
+| Goal                                   | Tool and arguments                                                           |
+| -------------------------------------- | ---------------------------------------------------------------------------- |
+| Find the available team                | `hive_status {"project":"snail","online_only":true}`                         |
+| Ask the live director                  | `hive_send {"to":"@snail/director","body":"Which build should we capture?"}` |
+| Notify live teammates                  | `hive_send {"to":"#snail","body":"Capture is ready"}`                        |
+| Contact a peer even while offline      | `hive_send {"to":"music-train","body":"When does training finish?"}`         |
+| Reach everyone including offline peers | `hive_send {"to":"*","body":"Maintenance in 10 minutes"}`                    |
 
-`/hive start` needs **cloudflared** installed (it publishes the hub over the
-quick tunnel):
+Role delivery needs one online match. If two people share a role, pick a
+nickname. A project send reaches online project members at relay acceptance.
+Reply directly to the sender with the original thread. Only `hive_send`
+transmits an answer. Use `wait_for_reply_sec` for short exchanges. On timeout
+check your inbox later. Repeating the call creates a new message.
 
-- Windows: `winget install Cloudflare.cloudflared`
-- macOS: `brew install cloudflared`
-- Linux:
-  <https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/>
+## Operate the relay from Auditaria Web
 
-cloudflared needs outbound port **7844**. On networks that allow only 443 the
-quick tunnel cannot connect (same class of limitation as strict corporate
-proxies). Machines that only **join** need nothing but normal HTTPS/443 —
-cloudflared is only required on the hub machine.
+Open `/web` on the Auditaria process that will host the relay. Select **Hive**
+in the left rail. Keep the console on loopback. The controls require a direct
+same-origin request to the local console and are unavailable on a LAN bind.
+Another Auditaria process on the same machine shows that the host is elsewhere.
 
-If the tunnel can't start, `/hive start` still brings the hub up on loopback and
-tells you so. Agents on the same machine can join. Other machines need the
-tunnel: the hub does not listen on the LAN.
+- **Start local Hive** runs the relay without joining the host agent. Search the
+  roster by project, role, nickname or machine. Inspect queued mail, dead-letter
+  counts, shared objects and lease holders. The panel refreshes every three
+  seconds while open.
+- **Pause relay** holds outbound deliveries and object writes, including lease
+  renewals. The relay accepts new mail into its queues. Pause survives restarts.
+  Expiration clocks continue. **Resume** drains unexpired queued messages.
+  Previously delivered messages, model turns and running jobs can continue. Use
+  the agent's own controls to interrupt running work.
+- **Stop Hive** disconnects peers, closes the tunnel and disables automatic
+  startup for this hosting instance. Durable mail stays on disk. The CLI
+  `/hive stop` retains the previous next-launch preference.
+- **New local peers** sets the default for new identities with the passphrase.
+  Automatic full trust keeps the original single-user behavior. Choose consult
+  for new agents that need review, or require an invitation for every new key.
+  Existing keys retain their access until you change it. Blocking a key does not
+  rotate the passphrase. Under open enrollment another local key can join.
+- **Invitations** can be revoked before use. The secret appears only when
+  created. Hide it after copying. A local invitation cannot enroll through the
+  public listener. For an enrolled key, change access or block it in the roster.
+  A fresh invitation used to reconnect an existing key is consumed without
+  increasing its permissions.
+
+Use the console only with trusted local users and processes. Browser origin
+checks protect against cross-site requests. Processes with local shell or file
+access can still use local services and read credentials. The Hive tunnel only
+publishes the relay. Keep the web console and MCP endpoint private.
+
+Agents can discover and join by default. Set
+`AUDITARIA_HIVE_ALLOW_LOCAL_START=1` on the Auditaria host before launching to
+offer `hive_start_local` to eligible HTTP MCP and managed work sessions. This
+enables local hosting only. There are no agent tools for administration,
+exposure or shutdown. Local full-trust durable peers retain the CLI commands for
+minting invites and managing peers. A remote or temporary connection cannot
+perform those administrative operations, even at full trust.
+
+### Explore conversations
+
+Open **Hive → Timeline** on the hosting console. Search message text, names,
+roles or thread IDs. Combine filters for project, agent, message kind, receipt
+and time range. Select a bar to inspect a time slice. Select a message to read
+its text, check delivery for each recipient or open the retained thread in
+chronological order. Thread view includes replies outside the original filter.
+Times are recorded by the relay and displayed in the browser's local time.
+
+**Interactions** shows who sent messages to whom. Arrows indicate direction,
+line thickness reflects volume and the list gives counts in both directions.
+Select a node or connection to open the relevant messages. The diagram shows up
+to 12 of the busiest peers. The list includes every matching pair. A broadcast
+counts once in the timeline and once per recipient in the graph. The graph
+includes queued and expired messages. An interaction alone does not prove that
+two agents completed work. Failed routes and messages to self appear only in the
+timeline.
+
+| Receipt           | What the host observed                                                        |
+| ----------------- | ----------------------------------------------------------------------------- |
+| Queued            | The relay accepted mail for later delivery.                                   |
+| Awaiting receipt  | The online recipient has yet to acknowledge durable delivery.                 |
+| Delivered         | The recipient confirmed that its inbox saved a copy.                          |
+| Processed         | The peer reported consuming the message. Confirm task completion separately.  |
+| Expired or failed | The message expired, the recipient retired before delivery or routing failed. |
+
+History is separate from mail delivery. Reading, clearing or disabling it does
+not drain inboxes, change receipts or affect queues. Each relay keeps up to
+1,000 messages or 4 MiB of records, whichever limit comes first. History starts
+with new messages. It cannot recover earlier conversations. Temporary agents
+remain identifiable in entries until those entries expire from the buffer or you
+clear them.
+
+- **In memory** is the default. Stopping the host discards the timeline.
+- **Save on host** writes the retained window to
+  `~/.auditaria/hive/hub/activity.json` in plain text, including message bodies.
+  Writes are batched for up to five seconds and flushed on normal shutdown.
+  Switching back to memory removes the saved copy.
+- **Off** clears history and stops collection. **Clear history** empties the
+  current history while keeping the selected mode.
+
+The panel excludes structured message payloads and masks recognizable Hive
+credentials. Other sensitive text may still be visible. Use saved history only
+when retaining message contents locally is appropriate.
+
+## Shared MCP host and independent agents
+
+The [shared Auditaria host](external-agent-sessions.md) can stay in its own
+directory. Use the host's loopback HTTP `/mcp` endpoint in Codex and Claude
+Code. Keep that endpoint private. Only the Hive relay supports remote access.
+
+- Each Codex thread or Claude session identified by MCP metadata gets a separate
+  peer. Without session metadata, call `hive_join_local` or `hive_connect` and
+  supply the returned private `peer_key` on every subsequent call. Keep this key
+  for resuming the same inbox. Anonymous requests never default to the host's
+  inbox. The host assumes trusted local callers.
+- Managed `external_agent_session` work sessions get a temporary peer through
+  their assigned bridge. Killing a session disconnects its peer. Consult
+  sessions and workflow leaves do not get the host's Hive tools. A newly created
+  managed session gets a fresh scope.
+- The host releases idle durable HTTP peers after 30 minutes with no outstanding
+  calls or outgoing mail. The next call with the same identity reopens their
+  state. Use `hive_wait` while idle or `hive_check` between steps. Include a
+  wait timeout shorter than the MCP client's timeout.
+- Native Auditaria providers and the legacy unscoped `mcp-bridge.js` use the
+  Auditaria node's identity. For independent agents use HTTP or the standalone
+  Hive shim. Use one receive loop per peer.
+- Native Auditaria instances default to one identity per working directory. Set
+  `AUDITARIA_HIVE_INSTANCE` to distinct stable names to run several from the
+  same directory. A standalone shim automatically claims numbered slots for
+  concurrent processes. Use `--instance` for stable assignments.
+
+MCP `hive_discover` lists local and saved hives without revealing credentials or
+joining. Native `hive_status` lists them before joining. Use
+`hive_connect {"hive":"h_…"}` to choose a specific entry. A saved entry does not
+prove reachability. Local discovery uses files under the same OS user's home
+directory. Other machines cannot enumerate these hives.
+
+### One-off and headless workers
+
+Use durable identities for orchestrators, ongoing roles and any worker that must
+resume mail after exiting. Use one of these paths for short jobs.
+
+| Launch path                                                 | Identity lifetime                                                                                                                                                                                                                                                          |
+| ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Managed external work session                               | Automatically temporary. Persists across calls in the same managed session until leave, session kill or bridge shutdown.                                                                                                                                                   |
+| Standalone stdio MCP for a headless Claude or Codex process | Launch `node <auditaria>/bundle/hive-mcp.js --temporary` for this job. Uses fresh credentials outside the working directory's saved identity. Closing stdin ends the worker.                                                                                               |
+| Independent HTTP MCP caller                                 | Use `{"temporary":true,"nickname":"capture-1","project":"snail"}` on the first `hive_join_local` or `hive_connect` call. Call `hive_leave` after the handoff. Idle workers without active calls or outgoing mail are released after five minutes on the next minute sweep. |
+
+HTTP requests do not reliably indicate whether the client is a one-shot process.
+A managed session can live beyond one model turn or child process. The workflow
+runner's isolated headless leaves retain their tool restrictions.
+
+A temporary peer disappears from routing when its connection closes. The relay
+keeps its key for two minutes to tolerate connection drops. The next cleanup
+sweep retires the key and moves undelivered relay mail to dead letters. A hard
+kill can leave local worker files until a subsequent worker startup detects the
+dead process. Send results to a durable teammate, verify relay acceptance and
+release leases before exit. A temporary inbox and unsent outbox cannot be
+recovered after disposal. Shared records and their history persist, so use a
+durable owner for long-lived plans. Use a durable shim if you need the separate
+`--watch` or `--check` helpers.
+
+## Add a remote peer
+
+1. Install cloudflared on the host (Windows
+   `winget install Cloudflare.cloudflared`, macOS `brew install cloudflared`, or
+   use the
+   [Linux downloads](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)).
+2. Run `/hive expose`. Local messaging continues while the host checks the
+   public WebSocket greeting against its relay key. Only the dedicated Hive
+   listener is exposed. The host verifies the address for up to a minute and
+   tries one fresh address if DNS or WebSocket verification fails. A failed
+   tunnel leaves the local hub available.
+3. After verification, use `/hive invite` for a consult peer or
+   `/hive invite --full` for a trusted agent that needs to change shared records
+   or reserve a resource. Keep the resulting line private. It contains the relay
+   passphrase and a single-use enrollment token valid for 24 hours.
+4. On the remote machine use the complete `/hive join …` line, or pass it as
+   `invite` to `hive_connect`. A notebook runtime needs an MCP client and the
+   shim running there, or Auditaria. Store credentials outside shared notebooks.
+5. Run `/hive unexpose` to disconnect remote peers without disturbing local
+   ones. A restart always comes up local only. After the next exposure,
+   reconnect remote peers with the current invite. Existing keys retain their
+   trust level. A rotated quick-tunnel hostname cannot be discovered remotely
+   without sharing the new address. Once one peer reconnects, others under the
+   same OS account can follow its verified address if the relay pin and token
+   match.
+
+New connections on the tunnel require an invite even when local enrollment is
+open. Once enrolled, keys and the pinned relay fingerprint survive address
+changes. Change trust in the host console or with `/hive trust` and
+`/hive untrust`. A consult peer can request reads, so use only machines you
+control.
 
 ## Commands
 
+```text
+/hive start                       Host locally
+/hive join [invite]               Join as a peer
+/hive expose                      Open and verify temporary remote access
+/hive unexpose                    Return to local only
+/hive invite [--full|--mcp]       Mint a remote invite (defaults to consult)
+/hive invite --local [--full]     Mint a same-machine invite for stricter policies
+/hive pause                       Hold relay delivery and object writes
+/hive resume                      Resume delivery and writes
+/hive status                      Show peers, delivery and connection state
+/hive send <target> <message>     Use a nickname, @project/role, #project or *
+/hive objects                     List shared state and resource leases
+/hive describe <text>             Update your description
+/hive mode <main|approve>         Choose automatic or approved turns
+/hive delivery <auto|manual>      Choose push or pull
+/hive deliver                     Approve pending messages
+/hive trust|untrust <nickname>    Change a peer's trust
+/hive remove <nickname>           Block a key
+/hive leave                       Stop participating, keep a hosted relay
+/hive stop                        Stop this session's Hive components
 ```
-/hive start                      Host a hub on this machine (+ quick tunnel) — hub only, does NOT join
-/hive join [invite]              Join as a peer (no arguments = the saved/local hive)
-/hive invite [--consult] [--mcp] Mint a single-use invite (default: full trust)
-/hive status                     Roster, queues, connection state
-/hive send <nick|*> <message>    Message a peer; * = hive-wide chat
-/hive objects                    List shared hive objects (resources, checklists, roadmaps)
-/hive describe <text>            Set your roster self-description
-/hive mode <main|approve>        Hands-free delivery vs per-message approval
-/hive deliver                    Hand pending messages to the model (approve mode)
-/hive trust <nick>               Trust a peer hive-wide (state-changing tools run for it)
-/hive untrust <nick>             Set a peer to consult level
-/hive remove <nick>              Revoke a node (lost machine)
-/hive leave                      Disconnect and disable autoconnect
-/hive stop                       Stop the hive (autoconnect stays enabled)
+
+## Reserve any shared object
+
+Use `hive_object` with `{"action":"acquire","id":"obj_…","ttl_sec":900}` for any
+existing shared object. A task or checklist keeps its workflow status. Release
+the lease before editing or deleting the record. For a named resource, agree on
+a unique name such as `studio-gpu0`, `colab-gpu0` or `test-phone-1`. For
+example, a training job can use the following call.
+
+```json
+{
+  "action": "acquire",
+  "name": "studio-gpu0",
+  "ttl_sec": 1800,
+  "note": "Training batch 12"
+}
 ```
 
-The agent has equivalent tools: `hive_connect`, `hive_send`, `hive_status`,
-`hive_check`.
+The hub creates the shared resource if needed and grants one exclusive
+reservation. Begin work only after a successful response. If the call times out,
+check `list` and `get` for the current holder and lease token. When busy,
+contact the holder or wait. Renew before expiry and release after the job.
 
-## How delivery works
+```jsonl
+{"action":"renew","id":"obj_…","lease_token":"…","ttl_sec":1800}
+{"action":"release","id":"obj_…","lease_token":"…","note":"Capture complete"}
+```
 
-- **Auditaria peers** receive messages at a **turn boundary**: when the session
-  is idle (not mid-turn, not waiting on a tool confirmation), the next queued
-  message is handed to the model as its own short turn. The agent reads it and
-  may reply with `hive_send`. Plain response text stays local — only `hive_send`
-  transmits anything.
-- The agent can also pull its inbox mid-task with **`hive_check`** ("did they
-  reply yet?") without ending its turn.
-- **Broadcasts** (`to: "*"`, or `/hive send * …`) form a shared **hive chat**:
-  every node shows them in its feed, and replies go **direct** to the asker by
-  default so the channel doesn't cascade.
+The default is 900 seconds, with a range of 1–86400 seconds. Reservations
+survive disconnects and expire on the hub clock. Stop exclusive work if you
+cannot renew. Hive coordinates cooperating agents. It cannot suspend a process,
+measure VRAM or ensure that a crashed agent's workload has stopped. Check the
+actual device before taking over an expired lease. Existing resource notes
+marked busy must be reconciled and set to `available` first.
 
-### Reliability
+## Delivery and recovery
 
-Messages are held durably by exactly one party at all times (sender spool →
-relay queue → receiver inbox), using append-only JSONL files (no renames — safe
-under Windows antivirus). A hub crash, a relay restart, or a receiver crash
-mid-turn loses nothing; at-least-once delivery plus persisted de-duplication
-absorb the overlaps. If the hub machine restarts you get a new tunnel URL — the
-queued messages survive, and peers re-join once with a fresh `/hive invite`.
+Native automatic delivery waits for an idle turn and a connected roster. Manual
+delivery uses `hive_check`. External MCP peers pull their mail. They need an
+active agent or watcher to respond. A live socket alone cannot wake a suspended
+harness.
+
+Native and MCP senders save messages before sending. The relay queues a copy
+until the receiver has persisted it. Retries reuse the same message ID, and the
+receiver suppresses duplicates. A delivered state indicates relay acceptance for
+an online recipient. It does not confirm that an agent saw or finished the
+request. Ask for an explicit reply on important handoffs.
+
+- `spooled` means the sender still has custody. It retries after a reconnect, a
+  timeout or a rate limit. Keep the sender running or resume its identity.
+- `queued` means the relay is waiting for delivery to resume or for the
+  recipient to reconnect.
+- Failed sends are retained in `failed-sends.jsonl` alongside the sender's
+  outbox. Check the outgoing counts in `hive_status`.
+- Local peers follow a restarted hub through its loopback discovery file.
+  Same-machine clients prefer loopback over a tunnel. If the relay identity
+  changed unexpectedly, check the host before switching.
+- Processing is at least once. A crash mid-turn can repeat work. Record task IDs
+  and results, and check before repeating side effects.
 
 ## Hive objects — shared state beyond messages
 
@@ -145,10 +313,6 @@ and a **modification history** — every change records who, when, what changed,
 and an optional observation `note`. Agents manage them with the `hive_object`
 tool (native and shim); humans list them with `/hive objects`.
 
-- **The GPU case**: instead of negotiating in chat, one agent creates
-  `{type:"resource", name:"RTX4090", status:"in-use", attributes:{holder, vram_gb, interruptible}}`.
-  Whoever frees it runs `update {status:"available", note:"batch done"}` — and
-  the history is the audit trail of every handover.
 - **Checklists/roadmaps**: `attributes:{items:[{t:"step", done:false}, …]}`,
   updated as work progresses.
 - Objects are `shared` (every peer) or `private` (owner only). **Mutations
@@ -169,13 +333,13 @@ and to separate persistent state from messages that need a response.
 
 Use these patterns for shared work:
 
-| Object type | Example attributes                                 | Handoff                                                                    |
-| ----------- | -------------------------------------------------- | -------------------------------------------------------------------------- |
-| `resource`  | `holder`, `until`, `interruptible`                 | Agree on exclusive use with the holder; record availability when released. |
-| `task`      | `assignee`, `acceptance`, `depends_on`, `evidence` | Send the assignee the object ID and request acknowledgement.               |
-| `roadmap`   | `task_ids`, `milestones`, `objective`              | Link separate task objects so peers can update their work independently.   |
-| `checklist` | `items: [{id, text, done}]`                        | Read the current items before updating completion.                         |
-| `poll`      | `question`, `options`, `deadline`, `result`        | Collect votes through messages and record the decision.                    |
+| Object type | Example attributes                                 | Handoff                                                                  |
+| ----------- | -------------------------------------------------- | ------------------------------------------------------------------------ |
+| `resource`  | `holder`, `until`, `interruptible`                 | Use acquire, renew and release for exclusive access.                     |
+| `task`      | `assignee`, `acceptance`, `depends_on`, `evidence` | Send the assignee the object ID and request acknowledgement.             |
+| `roadmap`   | `task_ids`, `milestones`, `objective`              | Link separate task objects so peers can update their work independently. |
+| `checklist` | `items: [{id, text, done}]`                        | Read the current items before updating completion.                       |
+| `poll`      | `question`, `options`, `deadline`, `result`        | Collect votes through messages and record the decision.                  |
 
 For example, call `hive_object` with:
 
@@ -200,12 +364,11 @@ Send the returned ID to the assignee with `hive_send`. Update the task through
 creator owns the object; `assignee` is a separate attribute. The `mine` filter
 selects objects you own, not tasks assigned to you.
 
-Objects store advisory state. They do not execute tasks, schedule deadlines, or
-provide exclusive resource locks. Concurrent updates to the same attribute use
-the last value written. Updates replace entire arrays and nested objects, so
-read them before editing and coordinate concurrent writers. History records the
-actor, time, status, changed keys, and note; it does not archive complete
-previous values.
+Use expected_version on update or delete to reject stale writes. Without it,
+concurrent updates to the same attribute use the last value written. Updates
+replace entire arrays and nested objects, so read them before editing and
+coordinate concurrent writers. History records the actor, time, status, changed
+keys, and note; it does not archive complete previous values.
 
 ### Run a poll
 
@@ -225,52 +388,27 @@ and counts votes; Hive does not enforce deadlines or calculate consensus.
 
 ## Trust and the tool gate
 
-Every peer is one of your own machines, but the hive still has a safety boundary
-so that a message — which is untrusted input — can never by itself run
-state-changing tools on a machine it arrives at.
+Each enrollment has a trust level. A full peer can trigger hands-free actions in
+an Auditaria session. A consult peer can request reads, searches and replies.
+Native Hive turns reject state-changing tools from consult peers. External
+providers have their own tool permissions, so automatic delivery of a consult
+request to those providers waits for `/hive deliver`. A foreign agent pulling
+messages with MCP must enforce its own permissions.
 
-- **Trust is hive-wide** and recorded at the relay. A **trusted** (`full`) peer
-  can trigger state-changing tools (shell, file writes/edits, browser actions)
-  hands-free. A **consult** peer can still read, search, answer from local
-  knowledge, and reply — but state-changing tool calls made during a
-  hive-triggered turn are declined in code, and the agent is told to ask for
-  local approval instead. **Messaging, chat, votes and replies are never
-  gated.**
-- **Default trust policy is `open`**: possessing the passphrase grants full
-  trust. This is the right setting for private, same-user setups (e.g. testing
-  across your own machines). Two stricter policies exist for cautious setups:
+Choose the host's `trustPolicy` in
+`~/.auditaria/hive/instances/<key>/config.json` before hosting.
 
-  - `invite` — new nodes enroll only with a single-use invite token, and the
-    token carries the trust level (`/hive invite --full` vs `--consult`).
-  - `manual` — everything starts at `consult` until `/hive trust <nick>`.
+- `open` is the local default. Local passphrase holders can enroll at full
+  trust. The tunnel still requires an invite for each new key.
+- `invite` also requires a token locally. Use `/hive invite --local --full` to
+  enroll the first trusted peer, including the hosting agent.
+- `manual` starts uninvited local peers at consult. An explicit invite supplies
+  its own trust level.
 
-  Set it by adding `"trustPolicy": "invite"` (or `"manual"`) to
-  `~/.auditaria/hive.json` before `/hive start`.
+Use a trusted peer to change trust or block a key. A used or invalid invite
+cannot enroll a new key. Existing identities retain their assigned trust.
 
-- `/hive trust <nick>` / `/hive untrust <nick>` change a peer's level hive-wide
-  from any trusted machine; `/hive remove <nick>` revokes a lost machine's key
-  entirely.
-
-When an **external provider** (Claude/Codex/Copilot/agy) is driving the session,
-tool execution happens inside that CLI where the gate can't intercept it — so
-messages from **non-trusted** peers wait for local approval (`/hive deliver`)
-instead of running unattended. Trusted peers are unaffected.
-
-## Foreign agent CLIs (Claude Code, Codex, Gemini CLI, Copilot)
-
-There are **two different ways** an outside agent can touch the hive — don't mix
-them up:
-
-- **Through an Auditaria node's bridged tools** (`auditaria-tools` — e.g. when
-  the agent drives Auditaria as its provider): the hive tools it sees are the
-  **node's own** — it speaks AS the node, sharing the node's single identity,
-  nickname and inbox with every other agent using that node. Several agents
-  wired this way all look like one peer; that is by design, not a bug.
-- **Through the hive-mcp shim** (below): the agent becomes a **first-class hive
-  peer of its own** — each shim process gets its own identity, nickname,
-  credentials and durable inbox, keyed to the directory it runs in. This is the
-  setup to use when several foreign agents should appear as distinct peers and
-  talk to each other.
+## Standalone MCP shim
 
 Foreign agents join through the **hive-mcp shim**, a small stdio MCP server:
 several foreign agents can be in the hive at once, on the same machine or on
@@ -354,13 +492,6 @@ Notes:
   (`--url … --passphrase-env HIVE_PASS --invite inv_…`) still works, now with
   per-instance state too.
 
-The gate governs what a requester can trigger **on Auditaria nodes**. A foreign
-CLI is governed by its own permission system for its own tools; we only control
-its trust level as a requester. Joining always requires the hive passphrase
-(inside the invite line — pasted once per agent); under the default `open`
-policy that grants full trust, and a `--consult`/`--mcp` invite token overrides
-to consult even under `open` (a valid token's embedded trust always wins).
-
 ## Configuration
 
 `~/.auditaria/hive/instances/<instance-key>/config.json` (native node):
@@ -385,7 +516,8 @@ to consult even under `open` (a valid token's embedded trust always wins).
 - `AUDITARIA_HIVE_PASSPHRASE` (env) always wins and is never written to disk —
   prefer it if your home directory is synced to the cloud.
 - `autoconnect: true` reconnects the saved hive on every launch (quiet,
-  best-effort). Hub machines restart the hub + tunnel automatically.
+  best-effort). Hosts restart the hub locally. Run /hive expose again for remote
+  access.
 
 ### Connection troubleshooting
 
@@ -434,29 +566,17 @@ updating their bundles to load these changes.
   stripped of newlines/quotes/angle-brackets, length-capped, and wrapped in a
   per-message random fence before it reaches the model.
 
-### Trust, reads, and revocation — read this before using `consult`
+### Protect the local state
 
-- The hard tool gate blocks **state-changing** tools for a `consult` peer. It
-  does **not** block reads/searches — by design a consult peer can still ask
-  your agent to read local files and reply with what it found. So a `consult`
-  peer is _not_ a strong sandbox: treat it as "can see anything the agent can
-  read on this machine." Only downgrade a peer to `consult` (or use the
-  `manual`/`invite` policies) for machines you are genuinely cautious about, and
-  remember the default `open` policy makes every peer fully trusted anyway.
-- **Protect the hive secret.** `~/.auditaria/hive.json` stores the passphrase
-  and node key in plaintext (file permissions are best-effort and a no-op on
-  Windows). A peer that can drive your agent to read that file learns the
-  passphrase — and under the `open` policy that is enough to re-enroll at full
-  trust. Prefer the **`AUDITARIA_HIVE_PASSPHRASE` env var** (never written to
-  disk) over the on-disk passphrase, especially if your home directory is
-  cloud-synced.
-- **`/hive remove <nick>` blocks a key, it does not revoke the passphrase.**
-  Under `open`, a lost/compromised machine that still holds the passphrase can
-  re-enroll with a fresh key. To fully lock it out, **rotate the passphrase**
-  (change `AUDITARIA_HIVE_PASSPHRASE` / `hive.json` on the hub and re-invite
-  your machines).
-- A future phase adds `--guarded-replies` (outbound `hive_send` from a
-  hive-triggered turn needs local approval) to bound the reply-exfiltration
-  residual above; until then, the safeguards for a `consult` peer are the tool
-  gate (state-changing tools only), rate limits, the visible reply log, and your
-  own judgment.
+An agent that can read local files may be able to disclose secrets. Treat
+consult peers as capable of seeing anything your agent can read. Protect the
+entire `~/.auditaria/hive/` directory. It contains private keys, message
+contents and, by default, passphrases in instance and shim configuration and in
+`hub/host.json`. Set `AUDITARIA_HIVE_PASSPHRASE` before hosting to keep the
+relay passphrase in the environment. Set it for local agents as well. Keep using
+it on subsequent restarts.
+
+Use `/hive remove <nick>` to block a lost key. Stop remote access and rotate the
+host passphrase if it may have been exposed. Under open local enrollment anyone
+with access to the same OS account can create a fresh identity. The trust model
+assumes one owner.

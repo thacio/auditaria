@@ -115,8 +115,8 @@ const ALWAYS_EXCLUDED_TOOLS = [
   'stagehand_browser',
   'context_management',
   'memory',
-  // AUDITARIA_HIVE_FEATURE: sub-agents must not speak as the node itself —
-  // hive participation is routed by the host node (plan §6.3).
+  // AUDITARIA_HIVE_FEATURE: always hide the host identity. The bridge
+  // supplies independent peer tools for work sessions only.
   'hive_connect',
   'hive_send',
   'hive_status',
@@ -265,6 +265,8 @@ export class AgentSessionManager {
 
     // Build exclude list for MCP bridge
     const excludeTools: string[] = [...ALWAYS_EXCLUDED_TOOLS];
+    // AUDITARIA_HIVE_FEATURE: scoped stdio drivers also filter tool names
+    // client-side. The server still excludes every native Hive tool.
     if (!allowSubAgents) excludeTools.push('external_agent_session');
     if (mode === 'consult') excludeTools.push(...CONSULT_EXCLUDED_TOOLS);
 
@@ -315,7 +317,10 @@ export class AgentSessionManager {
         toolBridgeCallId: bridge ? scopeId : undefined,
         toolBridgePort: bridge?.getPort() ?? undefined,
         toolBridgeScript: this.bridgeScriptPath,
-        toolBridgeExclude: excludeTools.length > 0 ? excludeTools : undefined,
+        toolBridgeExclude:
+          mode === 'consult'
+            ? excludeTools
+            : excludeTools.filter((t) => !t.startsWith('hive_')),
         promptFileId: sessionId,
         readOnly: mode === 'consult',
       });
@@ -356,6 +361,11 @@ export class AgentSessionManager {
     const unregister = bridge?.registerAgent(scopeId, {
       project,
       excluded: new Set(excludeTools),
+      // AUDITARIA_HIVE_FEATURE: a server-issued scope owns one foreign inbox.
+      hivePeer:
+        mode === 'consult'
+          ? undefined
+          : { id: scopeId, cwd: workspace, provider: providerKey },
       caller: () => {
         const nativeSessionId = driver.getSessionId();
         return nativeSessionId &&

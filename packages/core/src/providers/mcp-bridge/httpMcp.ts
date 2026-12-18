@@ -28,7 +28,10 @@ export async function serveMcp(
   req: IncomingMessage,
   res: ServerResponse,
   list: () => BridgeableToolSchema[],
-  execute: (request: ToolExecuteRequest) => Promise<ToolExecuteResponse>,
+  execute: (
+    request: ToolExecuteRequest,
+    signal: AbortSignal,
+  ) => Promise<ToolExecuteResponse>,
 ): Promise<void> {
   // No cross-origin browser requests, DNS aliases or background SSE streams.
   const hosts = ['127.0.0.1', 'localhost'].map(
@@ -52,12 +55,15 @@ export async function serveMcp(
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
     tools: list(),
   }));
-  server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
-    const result = await execute({
-      tool: params.name,
-      params: params.arguments ?? {},
-      caller: callerFromMeta(params._meta),
-    });
+  server.setRequestHandler(CallToolRequestSchema, async ({ params }, extra) => {
+    const result = await execute(
+      {
+        tool: params.name,
+        params: params.arguments ?? {},
+        caller: callerFromMeta(params._meta),
+      },
+      extra.signal,
+    );
     return {
       content: [{ type: 'text', text: result.content }],
       isError: result.isError,

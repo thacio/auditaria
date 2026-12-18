@@ -51,7 +51,7 @@ export function resolveCloudflared(): string {
 /** Actionable guidance when the tunnel cannot start (§8.3). */
 export function cloudflaredInstallHint(): string {
   return [
-    'cloudflared is required for /hive start (it publishes the hub over a free Cloudflare quick tunnel).',
+    'cloudflared is required for /hive expose (it publishes the hub over a free Cloudflare quick tunnel).',
     'Install it and try again:',
     '  Windows: winget install Cloudflare.cloudflared',
     '  macOS:   brew install cloudflared',
@@ -65,12 +65,13 @@ export function startQuickTunnel(
   localPort: number,
   signal?: AbortSignal,
 ): Promise<TunnelHandle> {
+  if (signal?.aborted) return Promise.reject(new Error('aborted'));
   let proc: ChildProcessByStdio<null, Readable, Readable>;
   try {
     proc = spawn(
       resolveCloudflared(),
-      ['tunnel', '--no-autoupdate', '--url', `http://localhost:${localPort}`],
-      { stdio: ['ignore', 'pipe', 'pipe'] },
+      ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${localPort}`],
+      { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true },
     );
   } catch (e) {
     return Promise.reject(
@@ -100,13 +101,17 @@ export function startQuickTunnel(
       reject(err);
     };
 
-    const scan = (chunk: Buffer) => {
-      const m = chunk.toString().match(URL_RE);
-      if (m) finish(m[0]);
-    };
-    // cloudflared prints the quick-tunnel URL to stderr.
-    proc.stderr.on('data', scan);
-    proc.stdout.on('data', scan);
+    // Chunks can split a hostname at any byte. Scan each stream independently.
+    for (const stream of [proc.stderr, proc.stdout]) {
+      let tail = '';
+      stream.on('data', (chunk: Buffer) => {
+        if (settled) return;
+        const data = tail + chunk.toString();
+        const match = data.match(URL_RE);
+        if (match) finish(match[0]);
+        tail = data.slice(-512);
+      });
+    }
     proc.on('error', () => fail(new Error(cloudflaredInstallHint())));
     proc.on('exit', (code) =>
       fail(

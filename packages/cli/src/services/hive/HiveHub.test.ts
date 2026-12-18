@@ -76,6 +76,7 @@ async function connectClient(
   nickname: string,
   opts: {
     passphrase?: string;
+    temporary?: boolean;
     inviteToken?: string;
     identity?: ReturnType<typeof generateIdentityKeyPair> & { nodeId: string };
     autoAck?: boolean;
@@ -95,6 +96,7 @@ async function connectClient(
       privateKeyPem: keys.privateKeyPem,
     },
     inviteToken: opts.inviteToken,
+    temporary: opts.temporary,
     getCard: () => makeCard(nickname, keys.nodeId),
   });
   clients.push(client);
@@ -500,4 +502,143 @@ describe('HiveHub', () => {
       return c?.deliveryMode === 'auto' && c?.lastConsumedTs === consumedAt + 5;
     });
   }, 40_000);
+});
+
+it('requires single-use invites for new tunnel peers even on open hubs and retains enrolled trust', async () => {
+  const h = await startHub();
+  const remote = { ...h, port: await h.openRemote() };
+  const identity = { ...generateIdentityKeyPair(), nodeId: makeNodeId() };
+  const local = await connectClient(h, 'native');
+  await expect(connectClient(remote, 'unknown')).rejects.toThrow(/invite/);
+  const token = h.mintInvite('consult');
+  const enrolled = await connectClient(remote, 'visitor', {
+    identity,
+    inviteToken: token,
+  });
+  expect(enrolled.client.getTrust()).toBe('consult');
+  await expect(
+    connectClient(remote, 'reused', { inviteToken: token }),
+  ).rejects.toThrow(/invite/);
+  await expect(
+    connectClient(h, 'reused-local', { inviteToken: token }),
+  ).rejects.toThrow(/invite/);
+  enrolled.client.stop();
+  const fresh = h.mintInvite('full');
+  const returned = await connectClient(remote, 'visitor', {
+    identity,
+    inviteToken: fresh,
+  });
+  expect(h.inspect().invites).toHaveLength(0);
+  expect(returned.client.getTrust()).toBe('consult');
+  h.closeRemote();
+  await waitFor(() => !returned.client.isOnline());
+  expect(local.client.isOnline()).toBe(true);
+});
+
+it('does not queue a second copy on ambiguous send-state, including after a relay restart', async () => {
+  const h = await startHub();
+  const identity = { ...generateIdentityKeyPair(), nodeId: makeNodeId() };
+  const a = await connectClient(h, 'sender', { identity });
+  const b = await connectClient(h, 'recipient', { autoAck: false });
+  const msg = envTo(a.nodeId, b.nodeId, 'stable message id');
+  await a.client.sendEnvelope(msg);
+  await a.client.sendEnvelope(msg);
+  await waitFor(() => b.delivered.length > 0);
+  expect(b.delivered).toHaveLength(1);
+  a.client.stop();
+  b.client.stop();
+  await h.close();
+  const restarted = await startHub();
+  const rejoined = await connectClient(restarted, 'sender', { identity });
+  await rejoined.client.sendEnvelope(msg);
+  expect(
+    restarted.listRoster().find((e) => e.card.nodeId === b.nodeId)?.queued,
+  ).toBe(1);
+});
+
+it('queues messages during a host pause and resumes delivery', async () => {
+  const h = await startHub();
+  const a = await connectClient(h, 'sender');
+  const b = await connectClient(h, 'recipient');
+  h.setPaused(true);
+  const result = await a.client.sendEnvelope(
+    envTo(a.nodeId, b.nodeId, 'hold this'),
+  );
+  expect(result.states[b.nodeId]).toBe('queued');
+  const observed = h.activity.read('', 0);
+  expect(observed.messages[0]).toMatchObject({
+    body: 'hold this',
+    from: { name: 'sender' },
+    recipients: [{ name: 'recipient', status: 'queued' }],
+  });
+  expect(b.delivered).toHaveLength(0);
+  expect(h.listRoster().find((r) => r.card.nodeId === b.nodeId)?.queued).toBe(
+    1,
+  );
+  h.setPaused(false);
+  await waitFor(() => b.delivered.length === 1);
+  await waitFor(
+    () =>
+      h.activity.read(observed.epoch, observed.revision).messages[0]
+        ?.recipients[0].status === 'delivered',
+  );
+  b.client.ack(b.delivered[0].env.id, 'processed');
+  await waitFor(
+    () =>
+      h.activity.read('', 0).messages[0].recipients[0].status === 'processed',
+  );
+  h.activity.clear();
+  expect(h.activity.summary().count).toBe(0);
+});
+it('restricts local enrollment, revokes outstanding invites and denies remote administration even with full trust', async () => {
+  const h = await startHub();
+  const remote = { ...h, port: await h.openRemote() };
+  const revoked = h.mintInvite('full');
+  const [info] = h.inspect().invites;
+  expect(JSON.stringify(info)).not.toContain(revoked);
+  h.revokeInvite(info.id);
+  await expect(
+    connectClient(remote, 'revoked', { inviteToken: revoked }),
+  ).rejects.toThrow(/invite/);
+  await expect(
+    connectClient(remote, 'local-only', {
+      inviteToken: h.mintInvite('full', true),
+    }),
+  ).rejects.toThrow(/invite/);
+  const a = await connectClient(remote, 'trusted', {
+    inviteToken: h.mintInvite('full'),
+  });
+  expect((await a.client.admin('invite', { trust: 'full' })).ok).toBe(false);
+});
+
+it('hides disconnected workers, retains their key during a flap and expires it on cleanup', async () => {
+  const h = await startHub('invite');
+  const identity = { ...generateIdentityKeyPair(), nodeId: makeNodeId() };
+  const first = await connectClient(h, 'worker', {
+    identity,
+    temporary: true,
+    inviteToken: h.mintInvite('consult'),
+  });
+  first.client.stop();
+  await waitFor(() => h.listRoster().length === 0);
+  const resumed = await connectClient(h, 'worker', {
+    identity,
+    temporary: true,
+  });
+  expect(resumed.client.getTrust()).toBe('consult');
+  expect(h.listRoster()[0].temporary).toBe(true);
+  resumed.client.stop();
+  await waitFor(() => h.listRoster().length === 0);
+  await h.close();
+  const file = path.join(dir, 'hub.json');
+  const state = JSON.parse(fs.readFileSync(file, 'utf8')) as {
+    enrollments: Record<string, { retireAt: number }>;
+  };
+  state.enrollments[identity.nodeId].retireAt = Date.now() - 1;
+  fs.writeFileSync(file, JSON.stringify(state));
+  const next = await startHub('invite');
+  expect(fs.readFileSync(file, 'utf8')).not.toContain(identity.nodeId);
+  await expect(
+    connectClient(next, 'expired', { identity, temporary: true }),
+  ).rejects.toThrow(/invite/);
 });

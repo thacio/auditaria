@@ -73,11 +73,14 @@ import {
   randomBytes,
   sanitizeExternalText,
   sanitizeInline,
+  shortHash,
   signChallenge,
   toB64,
   verifyAuthResponse,
   verifyChallengeSignature,
 } from './HiveCrypto.js';
+import { label } from './hiveDirectory.js';
+import { HiveActivity } from './HiveActivity.js';
 import { JsonlQueueStore, readJsonFile, writeJsonFile } from './HiveStore.js';
 
 // -------------------------------------------------------------------
@@ -87,18 +90,23 @@ import { JsonlQueueStore, readJsonFile, writeJsonFile } from './HiveStore.js';
 interface Enrollment {
   fingerprint: string;
   nickname: string;
+  card?: AgentCard;
   trust: TrustLevel;
   blocked?: boolean;
   enrolledAt: number;
+  temporary?: boolean;
+  retireAt?: number;
 }
 
 interface InviteRecord {
   trust: TrustLevel;
   expiresAt: number;
   used?: boolean;
+  localOnly?: boolean;
 }
 
 interface HubState {
+  paused?: boolean;
   urlToken: string;
   saltB64: string;
   hubPublicKeyPem: string;
@@ -120,18 +128,47 @@ export interface HiveHubOptions {
   port?: number;
   /** New-enrollment posture. Default 'open' — see TrustPolicy in types.ts. */
   trustPolicy?: TrustPolicy;
+  /** Allow a disconnected worker to resume before expiring its membership. */
+  workerGraceMs?: number;
   dataDir?: string;
   /** Called for operational notices (shown as dim UI lines). */
   onLog?: (text: string) => void;
 }
 
 export interface HiveHubHandle {
+  activity: HiveActivity;
   port: number;
   urlToken: string;
   hubFingerprint: string;
   /** Mint a single-use invite token with an embedded trust level. */
-  mintInvite(trust: TrustLevel): string;
+  mintInvite(trust: TrustLevel, localOnly?: boolean): string;
+  revokeInvite(id: string): void;
+  setPaused(paused: boolean): void;
+  setLocalPolicy(policy: TrustPolicy): void;
+  managePeer(op: 'trust' | 'untrust' | 'remove', nodeId: string): void;
+  inspect(): {
+    paused: boolean;
+    policy: TrustPolicy;
+    deadLetters: number;
+    invites: Array<{
+      id: string;
+      trust: TrustLevel;
+      expiresAt: number;
+      localOnly: boolean;
+    }>;
+    shared: Array<{
+      id: string;
+      type: string;
+      name: string;
+      status?: string;
+      holder?: string;
+      expiresAt?: number;
+    }>;
+  };
   listRoster(): RosterEntry[];
+  /** Separate loopback listener for the tunnel. Applies remote enrollment policy regardless of headers. */
+  openRemote(): Promise<number>;
+  closeRemote(): void;
   close(): Promise<void>;
 }
 
@@ -144,7 +181,8 @@ interface PeerConn {
   tokens: number;
   lastRefill: number;
   /** seq of entries delivered but not yet 'delivered'-acked. */
-  inFlight: Set<number>;
+  inFlight: Map<number, number>;
+  lastTraffic: number;
 }
 
 function defaultDataDir(): string {
@@ -156,7 +194,7 @@ export async function startHiveHub(
 ): Promise<HiveHubHandle> {
   const dataDir = options.dataDir ?? defaultDataDir();
   const statePath = path.join(dataDir, 'hub.json');
-  const trustPolicy: TrustPolicy = options.trustPolicy ?? 'open';
+  let trustPolicy: TrustPolicy = options.trustPolicy ?? 'open';
   const log = options.onLog ?? (() => {});
 
   // ---------------- persisted state ----------------
@@ -177,6 +215,10 @@ export async function startHiveHub(
 
   // Prune expired invites on start.
   const nowMs = Date.now();
+  const grace = options.workerGraceMs ?? 120_000;
+  for (const e of Object.values(state.enrollments)) {
+    if (e.temporary && !e.blocked) e.retireAt ??= nowMs + grace;
+  }
   for (const [id, inv] of Object.entries(state.invites)) {
     if (inv.used || inv.expiresAt < nowMs) delete state.invites[id];
   }
@@ -193,8 +235,27 @@ export async function startHiveHub(
 
   // ---------------- hive objects (shared/private state records) ----------------
   const objectsPath = path.join(dataDir, 'objects.json');
-  const objects =
+  let objects =
     readJsonFile<Record<string, HiveObjectRecord>>(objectsPath) ?? {};
+
+  const activity = new HiveActivity(path.join(dataDir, 'activity.json'), [
+    options.passphrase,
+    state.urlToken,
+  ]);
+  function activityPeer(id: string) {
+    const member = Object.hasOwn(state!.enrollments, id)
+      ? state!.enrollments[id]
+      : undefined;
+    if (!member)
+      return { id: 'unknown_' + shortHash(id), name: 'Unknown peer' };
+    return {
+      id,
+      name: member.nickname,
+      project: member.card?.project,
+      role: member.card?.role,
+      temporary: member.temporary,
+    };
+  }
 
   // ---------------- per-peer durable queues ----------------
   const queues = new Map<string, JsonlQueueStore<QueuedEnvelope>>();
@@ -224,7 +285,9 @@ export async function startHiveHub(
   const conns = new Map<string, PeerConn>(); // nodeId -> live connection
   const fails = new Map<string, { count: number; first: number }>();
   let unauthedCount = 0;
-  const MAX_UNAUTHED = 16;
+  const MAX_UNAUTHED = 32;
+  const remoteRequests = new WeakSet<IncomingMessage>();
+  const remoteSockets = new Set<WebSocket>();
 
   // ---------------- helpers ----------------
 
@@ -267,7 +330,7 @@ export async function startHiveHub(
    * exempt.
    */
   function isLoopbackConn(req: IncomingMessage): boolean {
-    return isLoopbackAddr(req.socket.remoteAddress);
+    return !remoteRequests.has(req) && isLoopbackAddr(req.socket.remoteAddress);
   }
 
   function isLockedOut(req: IncomingMessage): boolean {
@@ -297,6 +360,7 @@ export async function startHiveHub(
     const enr = state!.enrollments[nodeId];
     if (!enr || enr.blocked) return undefined;
     const live = conns.get(nodeId);
+    if (!live && enr.temporary) return undefined;
     const card: AgentCard = live
       ? live.card
       : {
@@ -314,9 +378,11 @@ export async function startHiveHub(
           lastSeen: 0,
           deliveryMode: 'auto', // AUDITARIA_HIVE_FEATURE
           lastConsumedTs: 0, // AUDITARIA_HIVE_FEATURE
+          ...enr.card,
         };
     return {
-      card,
+      card: live ? card : { ...card, status: 'offline' },
+      temporary: enr.temporary,
       trust: enr.trust,
       online: !!live,
       queued: queueFor(nodeId).size,
@@ -348,6 +414,8 @@ export async function startHiveHub(
       // quotes / angle brackets) so they can't inject adjacent lines into a
       // fence attribute or spoof a roster/feed row.
       nickname: sanitizeInline(String(card.nickname ?? ''), 60),
+      project: label(card.project || card.cwdName),
+      role: label(card.role),
       machine: sanitizeInline(String(card.machine ?? ''), 80),
       platform: sanitizeInline(String(card.platform ?? ''), 20),
       cwdName: sanitizeInline(String(card.cwdName ?? ''), 80),
@@ -384,10 +452,13 @@ export async function startHiveHub(
 
   /** Suffix visually-colliding nicknames, not just exact duplicates (§4.2). */
   function resolveNicknameCollision(nickname: string, nodeId: string): string {
-    const base = nickname || 'peer';
+    const base =
+      !nickname || /^[*#@]/.test(nickname) || /^n_/.test(nickname)
+        ? 'peer'
+        : nickname;
     const taken = new Set(
       Object.entries(state!.enrollments)
-        .filter(([id]) => id !== nodeId)
+        .filter(([id, e]) => id !== nodeId && (!e.temporary || conns.has(id)))
         .map(([, e]) => normalizeNickname(e.nickname)),
     );
     if (!taken.has(normalizeNickname(base))) return base;
@@ -401,7 +472,11 @@ export async function startHiveHub(
   function nodeIdByNickname(nickname: string): string | undefined {
     const norm = normalizeNickname(nickname);
     for (const [id, enr] of Object.entries(state!.enrollments)) {
-      if (normalizeNickname(enr.nickname) === norm) return id;
+      if (
+        (!enr.temporary || conns.has(id)) &&
+        normalizeNickname(enr.nickname) === norm
+      )
+        return id;
     }
     return undefined;
   }
@@ -410,17 +485,31 @@ export async function startHiveHub(
 
   function sweepExpired(): void {
     const now = Date.now();
+    let dirty = false;
+    for (const [key, invite] of Object.entries(state!.invites)) {
+      if (invite.expiresAt <= now) {
+        delete state!.invites[key];
+        dirty = true;
+      }
+    }
     for (const [nodeId, q] of queues) {
+      const e = state!.enrollments[nodeId];
+      const retiring =
+        e?.temporary &&
+        !e.blocked &&
+        !conns.has(nodeId) &&
+        (e.retireAt ?? Infinity) <= now;
       const conn = conns.get(nodeId);
       for (const { seq, value } of q.entries()) {
         const ttlMs = (value.env.ttlSec || DEFAULT_TTL_SEC) * 1000;
-        if (now - value.enqueuedAt > ttlMs) {
+        if (retiring || now - value.enqueuedAt > ttlMs) {
           // Don't expire a frame already delivered and awaiting its ack — the
           // receiver may still complete it, which would make an 'expired'
           // receipt to the sender a false custody signal.
           if (conn?.inFlight.has(seq)) continue;
+          dlq.enqueue(value);
           q.ack(seq);
-          dlq.enqueue(value, false);
+          activity.receipt(value.env.id, nodeId, 'expired', value.env.from);
           const senderConn = conns.get(value.env.from);
           if (senderConn) {
             send(senderConn.ws, {
@@ -428,33 +517,76 @@ export async function startHiveHub(
               id: value.env.id,
               by: nodeId,
               level: 'expired',
-              note: 'message expired in the relay queue before delivery',
+              note: retiring
+                ? 'temporary peer retired before delivery'
+                : 'message expired in the relay queue before delivery',
             });
           }
         }
       }
+      if (retiring) {
+        q.discardEmpty();
+        queues.delete(nodeId);
+        delete state!.enrollments[nodeId];
+        dirty = true;
+      }
     }
+    if (dirty) saveState();
     // DLQ pruned on its own TTL (keep 7 days).
     for (const { seq, value } of dlq.entries()) {
       if (now - value.enqueuedAt > 7 * 24 * 3_600_000) dlq.ack(seq);
     }
   }
-  const sweepTimer = setInterval(sweepExpired, 60_000);
+  // Expire old backlog before any reconnect replay. Destroy half-open
+  // connections and replay missed acks even when the socket stays open.
+  sweepExpired();
+  const watchdog = setInterval(() => {
+    const now = Date.now();
+    for (const conn of conns.values()) {
+      if (now - conn.lastTraffic > 105_000) {
+        conn.ws.terminate();
+        continue;
+      }
+      if (conn.inFlight.size) tryDeliver(conn.nodeId);
+    }
+    for (const [key, entry] of fails)
+      if (now - entry.first > AUTH_FAIL_WINDOW_MS) fails.delete(key);
+  }, 5000);
+  watchdog.unref?.();
+  const sweepTimer = setInterval(() => {
+    try {
+      sweepExpired();
+    } catch {
+      log(
+        'Hive storage error during cleanup. Check disk space and permissions.',
+      );
+    }
+  }, 60_000);
   sweepTimer.unref?.();
 
   // ---------------- delivery ----------------
 
   function tryDeliver(nodeId: string): void {
+    if (state!.paused) return;
     const conn = conns.get(nodeId);
     if (!conn) return;
     const q = queueFor(nodeId);
     for (const { seq, value } of q.entries()) {
-      if (conn.inFlight.has(seq)) continue;
+      const lastSent = conn.inFlight.get(seq);
+      if (lastSent !== undefined && Date.now() - lastSent < 15_000) continue;
+      if (
+        lastSent !== undefined &&
+        Date.now() - value.enqueuedAt > value.env.ttlSec * 1000
+      ) {
+        conn.inFlight.delete(seq);
+        continue;
+      }
+      if (Date.now() - value.enqueuedAt > value.env.ttlSec * 1000) continue;
       // Mark in-flight only if the frame actually went out. A failed write
       // (e.g. backpressure) otherwise strands the entry — skipped forever on
       // this connection until it reconnects.
       if (send(conn.ws, { t: 'deliver', env: value.env, seq })) {
-        conn.inFlight.add(seq);
+        conn.inFlight.set(seq, Date.now());
       }
     }
   }
@@ -465,8 +597,23 @@ export async function startHiveHub(
    */
   function routeToPeer(env: HiveEnvelope, recipient: string): SendState {
     const enr = state!.enrollments[recipient];
-    if (!enr || enr.blocked) return 'unknown-peer';
+    if (
+      !Object.hasOwn(state!.enrollments, recipient) ||
+      !enr ||
+      enr.blocked ||
+      (enr.temporary && !conns.has(recipient))
+    )
+      return 'unknown-peer';
     const q = queueFor(recipient);
+    if (
+      q
+        .entries()
+        .some(
+          ({ value }) => value.env.id === env.id && value.env.from === env.from,
+        )
+    ) {
+      return !state!.paused && conns.has(recipient) ? 'delivered' : 'queued';
+    }
     if (q.size >= QUEUE_DEPTH_CAP) {
       dlq.enqueue(
         { env, enqueuedAt: Date.now(), wantsReceipt: env.ack === 'processed' },
@@ -479,7 +626,7 @@ export async function startHiveHub(
       enqueuedAt: Date.now(),
       wantsReceipt: env.ack === 'processed',
     });
-    const online = conns.has(recipient);
+    const online = !state!.paused && conns.has(recipient);
     if (online) tryDeliver(recipient);
     return online ? 'delivered' : 'queued';
   }
@@ -503,7 +650,23 @@ export async function startHiveHub(
 
   function handleSend(conn: PeerConn, msg: SendMsg): void {
     const raw = JSON.stringify(msg.env ?? {});
-    if (raw.length > MAX_MESSAGE_BYTES) {
+    if (
+      !msg.env ||
+      typeof msg.env.id !== 'string' ||
+      !msg.env.id ||
+      typeof msg.env.body !== 'string' ||
+      typeof msg.env.to !== 'string' ||
+      typeof msg.env.thread !== 'string'
+    ) {
+      send(conn.ws, {
+        t: 'send-state',
+        ref: msg.ref,
+        states: {},
+        error: 'invalid envelope',
+      });
+      return;
+    }
+    if (Buffer.byteLength(raw) > MAX_MESSAGE_BYTES) {
       send(conn.ws, {
         t: 'send-state',
         ref: msg.ref,
@@ -516,19 +679,36 @@ export async function startHiveHub(
       ...msg.env,
       from: conn.nodeId, // never trust the sender-claimed origin
       hops: Math.min(Number(msg.env.hops ?? 0), 1),
-      ttlSec: Math.min(Number(msg.env.ttlSec) || DEFAULT_TTL_SEC, 7 * 86_400),
+      ttlSec: Math.min(
+        Number(msg.env.ttlSec) || DEFAULT_TTL_SEC,
+        DEFAULT_TTL_SEC,
+      ),
       ts: Number(msg.env.ts) || Date.now(),
     };
 
     const recipients =
-      env.to === '*'
+      env.to === '*' || env.to.startsWith('#')
         ? Object.keys(state!.enrollments).filter(
-            (id) => id !== conn.nodeId && !state!.enrollments[id].blocked,
+            (id) =>
+              id !== conn.nodeId &&
+              !state!.enrollments[id].blocked &&
+              (!state!.enrollments[id].temporary || conns.has(id)) &&
+              (env.to === '*' ||
+                conns.get(id)?.card.project === env.to.slice(1)),
           )
         : [env.to];
-
-    // Broadcasts count as N sends against the rate limit (§5.4).
-    if (!takeTokens(conn, Math.max(1, recipients.length))) {
+    if (!recipients.length) {
+      if (takeTokens(conn, 1)) activity.record(env, {}, activityPeer);
+      send(conn.ws, {
+        t: 'send-state',
+        ref: msg.ref,
+        states: {},
+        error: 'no matching recipients',
+      });
+      return;
+    }
+    // Even a large roster must be able to broadcast from a full bucket.
+    if (!takeTokens(conn, Math.min(RATE_LIMIT_PER_MIN, recipients.length))) {
       send(conn.ws, {
         t: 'send-state',
         ref: msg.ref,
@@ -540,10 +720,11 @@ export async function startHiveHub(
       return;
     }
 
-    const states: Record<string, SendState> = {};
-    for (const recipient of recipients) {
-      states[recipient] = routeToPeer(env, recipient);
-    }
+    indexReceipt(env);
+    const states = Object.fromEntries(
+      recipients.map((recipient) => [recipient, routeToPeer(env, recipient)]),
+    );
+    activity.record(env, states, activityPeer);
     send(conn.ws, { t: 'send-state', ref: msg.ref, states });
   }
 
@@ -556,6 +737,12 @@ export async function startHiveHub(
         if (value.env.id === msg.id) {
           q.ack(seq);
           conn.inFlight.delete(seq);
+          activity.receipt(
+            value.env.id,
+            conn.nodeId,
+            'delivered',
+            value.env.from,
+          );
           break;
         }
       }
@@ -575,6 +762,7 @@ export async function startHiveHub(
         }
       }
       const origin = receiptIndex.get(msg.id);
+      activity.receipt(msg.id, conn.nodeId, 'processed', origin);
       if (origin) {
         const senderConn = conns.get(origin);
         if (senderConn) {
@@ -612,6 +800,10 @@ export async function startHiveHub(
     }
   }
 
+  // Restore receipt routing for mail queued before a restart.
+  for (const q of queues.values()) {
+    for (const { value } of q.entries()) indexReceipt(value.env);
+  }
   function handleCard(conn: PeerConn, msg: CardMsg): void {
     const patch = msg.patch ?? {};
     const merged = sanitizeCard({ ...conn.card, ...patch }, conn.nodeId);
@@ -619,6 +811,15 @@ export async function startHiveHub(
     merged.nickname =
       state!.enrollments[conn.nodeId]?.nickname ?? merged.nickname;
     conn.card = merged;
+    const enrollment = state!.enrollments[conn.nodeId];
+    if (
+      merged.selfDescription !== enrollment.card?.selfDescription ||
+      merged.project !== enrollment.card?.project ||
+      merged.role !== enrollment.card?.role
+    ) {
+      enrollment.card = merged;
+      saveState();
+    }
     const entry = rosterEntryFor(conn.nodeId);
     if (entry) {
       // AUDITARIA_HIVE_FEATURE: echo the update to the ORIGINATOR too (no
@@ -646,11 +847,41 @@ export async function startHiveHub(
     }
     // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
     const params = (msg.params ?? {}) as unknown as HiveObjectOpParams;
-    const res = applyObjectOp(objects, params, {
+    const writing = !['list', 'get', 'history'].includes(params.action);
+    if (writing && state!.paused) {
+      reply({
+        ok: false,
+        error:
+          'The host has paused Hive. Shared writes and lease renewals are on hold.',
+      });
+      return;
+    }
+    if (
+      params.visibility === 'private' &&
+      state!.enrollments[conn.nodeId].temporary
+    ) {
+      reply({ ok: false, error: 'Private objects need a durable identity.' });
+      return;
+    }
+    // Work on a copy until the replacement file is durable. In particular a
+    // failed release must not make the device available to another peer.
+    const next = writing ? structuredClone(objects) : objects;
+    const res = applyObjectOp(next, params, {
       nodeId: conn.nodeId,
       trust: conn.trust,
     });
-    if (res.changed) writeJsonFile(objectsPath, objects);
+    if (res.changed) {
+      try {
+        writeJsonFile(objectsPath, next);
+        objects = next;
+      } catch {
+        reply({
+          ok: false,
+          error: 'Could not persist object change. Check hub storage.',
+        });
+        return;
+      }
+    }
     reply({
       ok: res.ok,
       error: res.error,
@@ -659,84 +890,82 @@ export async function startHiveHub(
     });
   }
 
-  function handleAdmin(conn: PeerConn, msg: AdminMsg): void {
-    const reply = (res: Omit<AdminResultMsg, 't' | 'ref'>) =>
-      send(conn.ws, { t: 'admin-result', ref: msg.ref, ...res });
+  function mintInvite(trust: TrustLevel, localOnly = false) {
+    const token = makeInviteTokenId();
+    state!.invites[token] = {
+      trust,
+      localOnly,
+      expiresAt: Date.now() + INVITE_TTL_MS,
+    };
+    saveState();
+    return token;
+  }
 
-    // Hive-wide administration is honored only from trusted peers (§6.1).
-    if (conn.trust !== 'full') {
-      reply({ ok: false, error: 'not permitted — this peer is not trusted' });
-      return;
-    }
-
-    switch (msg.op) {
-      case 'invite': {
-        const trust: TrustLevel = msg.trust === 'consult' ? 'consult' : 'full';
-        const tokenId = makeInviteTokenId();
-        state!.invites[tokenId] = {
-          trust,
-          expiresAt: Date.now() + INVITE_TTL_MS,
-        };
-        saveState();
-        reply({ ok: true, data: { token: tokenId, trust } });
-        return;
-      }
-      case 'trust':
-      case 'untrust': {
-        const target = msg.nickname
-          ? nodeIdByNickname(msg.nickname)
-          : undefined;
-        if (!target || !state!.enrollments[target]) {
-          reply({ ok: false, error: `unknown peer: ${msg.nickname}` });
-          return;
-        }
-        state!.enrollments[target].trust =
-          msg.op === 'trust' ? 'full' : 'consult';
-        saveState();
-        const liveTarget = conns.get(target);
-        if (liveTarget) liveTarget.trust = state!.enrollments[target].trust;
-        const entry = rosterEntryFor(target);
-        if (entry) broadcastEvent({ t: 'event', kind: 'trust_changed', entry });
-        reply({
-          ok: true,
-          data: { nodeId: target, trust: state!.enrollments[target].trust },
+  function managePeer(op: 'trust' | 'untrust' | 'remove', nodeId: string) {
+    if (!Object.hasOwn(state!.enrollments, nodeId) || !rosterEntryFor(nodeId))
+      throw new Error('Unknown peer. Refresh the roster.');
+    const e = state!.enrollments[nodeId];
+    const live = conns.get(nodeId);
+    if (op === 'remove') {
+      e.blocked = true;
+      saveState();
+      if (live) {
+        send(live.ws, {
+          t: 'authfail',
+          reason: 'this node was removed from the hive',
         });
-        return;
+        live.ws.close();
       }
-      case 'remove': {
-        const target = msg.nickname
-          ? nodeIdByNickname(msg.nickname)
-          : undefined;
-        if (!target || !state!.enrollments[target]) {
-          reply({ ok: false, error: `unknown peer: ${msg.nickname}` });
-          return;
-        }
-        // Revocation for a lost machine: delete the binding and block the
-        // fingerprint by keeping a tombstone (§4.1).
-        state!.enrollments[target].blocked = true;
-        saveState();
-        const liveTarget = conns.get(target);
-        if (liveTarget) {
-          send(liveTarget.ws, {
-            t: 'authfail',
-            reason: 'this node was removed from the hive',
-          });
-          try {
-            liveTarget.ws.close();
-          } catch {
-            /* ignore */
-          }
-        }
-        broadcastEvent({ t: 'event', kind: 'removed', nodeId: target });
-        reply({ ok: true, data: { nodeId: target } });
-        return;
-      }
-      default:
-        reply({ ok: false, error: `unknown admin op` });
+      broadcastEvent({ t: 'event', kind: 'removed', nodeId });
+    } else {
+      e.trust = op === 'trust' ? 'full' : 'consult';
+      saveState();
+      if (live) live.trust = e.trust;
+      broadcastEvent({
+        t: 'event',
+        kind: 'trust_changed',
+        entry: rosterEntryFor(nodeId),
+      });
     }
   }
 
-  // ---------------- connection lifecycle ----------------
+  function handleAdmin(conn: PeerConn, msg: AdminMsg): void {
+    const reply = (res: Omit<AdminResultMsg, 't' | 'ref'>) =>
+      send(conn.ws, { t: 'admin-result', ref: msg.ref, ...res });
+    if (
+      conn.trust !== 'full' ||
+      remoteSockets.has(conn.ws) ||
+      state!.enrollments[conn.nodeId].temporary
+    ) {
+      reply({
+        ok: false,
+        error: 'Administration requires a trusted, durable local peer.',
+      });
+      return;
+    }
+    if (msg.op === 'invite') {
+      const trust = msg.trust === 'full' ? 'full' : 'consult';
+      reply({
+        ok: true,
+        data: { token: mintInvite(trust, msg.localOnly === true), trust },
+      });
+      return;
+    }
+    if (msg.op !== 'trust' && msg.op !== 'untrust' && msg.op !== 'remove') {
+      reply({ ok: false, error: 'Unknown admin operation' });
+      return;
+    }
+    const nodeId = msg.nickname ? nodeIdByNickname(msg.nickname) : undefined;
+    if (!nodeId || !rosterEntryFor(nodeId)) {
+      reply({ ok: false, error: 'Unknown peer' });
+      return;
+    }
+    managePeer(msg.op, nodeId);
+    reply({
+      ok: true,
+      data: { nodeId, trust: state!.enrollments[nodeId].trust },
+    });
+  }
 
   function handleConnection(ws: WebSocket, req: IncomingMessage): void {
     if (isLockedOut(req)) {
@@ -789,7 +1018,7 @@ export async function startHiveHub(
       } catch {
         return;
       }
-      if (msg.t !== 'auth') return;
+      if (msg?.t !== 'auth') return;
 
       const failAuth = (reason: string) => {
         noteFail(req);
@@ -815,7 +1044,11 @@ export async function startHiveHub(
         // private key matching the presented public key, for THIS challenge.
         const nodeId = String(msg.nodeId ?? '');
         const nodePub = String(msg.nodePub ?? '');
-        if (!nodeId || !nodePub) {
+        if (
+          !/^[a-zA-Z0-9_-]{1,80}$/.test(nodeId) ||
+          nodeId in Object.prototype ||
+          !nodePub
+        ) {
           failAuth('missing node identity');
           return;
         }
@@ -826,7 +1059,12 @@ export async function startHiveHub(
         const fingerprint = fingerprintOfPublicKey(nodePub);
 
         const existing = state!.enrollments[nodeId];
-        if (existing?.blocked) {
+        if (
+          existing?.blocked ||
+          Object.values(state!.enrollments).some(
+            (e) => e.blocked && e.fingerprint === fingerprint,
+          )
+        ) {
           failAuth('this node was removed from the hive');
           return;
         }
@@ -840,6 +1078,18 @@ export async function startHiveHub(
 
         let trust: TrustLevel;
         let nickname: string;
+        const invite =
+          typeof msg.inviteToken === 'string'
+            ? state!.invites[msg.inviteToken]
+            : undefined;
+        const valid =
+          invite &&
+          !invite.used &&
+          invite.expiresAt > Date.now() &&
+          !(invite.localOnly && remoteRequests.has(req));
+        // A returning key may present a new invite after a tunnel rotation.
+        // Burn that token too, without changing its enrolled permissions.
+        if (valid) delete state!.invites[msg.inviteToken!];
         if (existing) {
           trust = existing.trust;
           const requested = sanitizeInline(
@@ -852,22 +1102,18 @@ export async function startHiveHub(
           existing.nickname = nickname;
         } else {
           // New enrollment — trust assignment per policy (§6.1).
-          const invite = msg.inviteToken
-            ? state!.invites[msg.inviteToken]
-            : undefined;
-          const inviteValid =
-            invite && !invite.used && invite.expiresAt > Date.now();
-          if (inviteValid) {
+          if (valid) {
             trust = invite.trust;
-            invite.used = true;
-            delete state!.invites[msg.inviteToken!];
+          } else if (msg.inviteToken) {
+            failAuth('invite token invalid, expired, or already used');
+            return;
+          } else if (remoteRequests.has(req)) {
+            failAuth('this hive enrolls new nodes by invite over a tunnel');
+            return;
           } else if (trustPolicy === 'open') {
             // Passphrase possession grants full trust — the configured
             // posture for private, same-user setups (e.g. local testing).
             trust = 'full';
-          } else if (trustPolicy === 'invite' && msg.inviteToken) {
-            failAuth('invite token invalid, expired, or already used');
-            return;
           } else if (trustPolicy === 'invite') {
             failAuth(
               'this hive enrolls new nodes by invite — mint one with /hive invite',
@@ -886,10 +1132,18 @@ export async function startHiveHub(
             fingerprint,
             nickname,
             trust,
+            temporary: msg.temporary === true,
             enrolledAt: Date.now(),
           };
         }
+        const card = sanitizeCard(msg.card, nodeId);
+        card.nickname = nickname;
+        state!.enrollments[nodeId].card = card;
+        if (state!.enrollments[nodeId].temporary)
+          delete state!.enrollments[nodeId].retireAt;
         saveState();
+        if (state!.enrollments[nodeId].temporary)
+          state!.enrollments[nodeId].retireAt = Date.now() + grace;
 
         authed = true;
         clearTimeout(authTimer);
@@ -900,6 +1154,12 @@ export async function startHiveHub(
 
         const proof = await makeAuthProof(authKey, challenge);
         if (ws.readyState !== WebSocket.OPEN) return;
+        const enrollment = state!.enrollments[nodeId];
+        if (!enrollment || enrollment.blocked) {
+          ws.close();
+          return;
+        }
+        trust = enrollment.trust;
         const clientChallenge = fromB64(String(msg.clientChallenge ?? ''));
         const hubSig = signChallenge(state!.hubPrivateKeyPem, clientChallenge);
 
@@ -919,8 +1179,6 @@ export async function startHiveHub(
           conns.delete(nodeId);
         }
 
-        const card = sanitizeCard(msg.card, nodeId);
-        card.nickname = nickname;
         const conn: PeerConn = {
           ws,
           nodeId,
@@ -928,9 +1186,11 @@ export async function startHiveHub(
           trust,
           tokens: RATE_LIMIT_PER_MIN,
           lastRefill: Date.now(),
-          inFlight: new Set(),
+          inFlight: new Map(),
+          lastTraffic: Date.now(),
         };
         conns.set(nodeId, conn);
+        if (enrollment.temporary) delete enrollment.retireAt;
 
         send(ws, {
           t: 'authok',
@@ -949,7 +1209,13 @@ export async function startHiveHub(
 
         // Post-auth message pump for this connection.
         ws.on('message', (raw: Buffer, bin: boolean) => {
-          if (bin) return;
+          if (
+            bin ||
+            conns.get(nodeId) !== conn ||
+            state!.enrollments[nodeId].blocked
+          )
+            return;
+          conn.lastTraffic = Date.now();
           let m: ClientToHubMsg;
           try {
             // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
@@ -963,7 +1229,6 @@ export async function startHiveHub(
                 send(ws, { t: 'pong' });
                 return;
               case 'msg':
-                indexReceipt({ ...m.env, from: nodeId });
                 handleSend(conn, m);
                 return;
               case 'ack':
@@ -983,7 +1248,7 @@ export async function startHiveHub(
             }
           } catch (e) {
             log(
-              `hive: error handling ${String((m as { t?: string }).t)} from ${nickname}: ${e instanceof Error ? e.message : String(e)}`,
+              `hive: error handling ${String(m?.t)} from ${nickname}: ${e instanceof Error ? e.message : String(e)}`,
             );
           }
         });
@@ -994,6 +1259,17 @@ export async function startHiveHub(
         ws.on('close', () => {
           if (conns.get(nodeId) === conn) {
             conns.delete(nodeId);
+            const enrollment = state!.enrollments[nodeId];
+            if (enrollment?.temporary && !enrollment.blocked) {
+              enrollment.retireAt = Date.now() + grace;
+              try {
+                saveState();
+              } catch {
+                log('Could not store worker expiration. Check Hive storage.');
+              }
+              broadcastEvent({ t: 'event', kind: 'removed', nodeId });
+              return;
+            }
             const offEntry = rosterEntryFor(nodeId);
             broadcastEvent({
               t: 'event',
@@ -1022,28 +1298,42 @@ export async function startHiveHub(
   // ---------------- HTTP + WS server ----------------
 
   const wsPath = `/${state.urlToken}/ws`;
-  const http = createServer((req, res) => {
-    // Zero pre-auth metadata: anything that isn't the exact WS path 404s.
-    res.writeHead(404).end('Not found');
-  });
+  const listener = (remote = false) => {
+    const http = createServer((req, res) => {
+      // Zero pre-auth metadata: anything that isn't the exact WS path 404s.
+      res.writeHead(404).end('Not found');
+    });
 
-  // Cap frame size at the server so an unauthenticated peer can't push
-  // oversized frames (the 64KB message cap is only enforced post-auth in
-  // handleSend). Leaves generous headroom over MAX_MESSAGE_BYTES for the
-  // JSON envelope + auth card/keys.
+    http.on('upgrade', (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+      const url = (req.url ?? '').split('?')[0];
+      if (url !== wsPath) {
+        socket.destroy();
+        return;
+      }
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        if (remote) {
+          remoteRequests.add(req);
+          remoteSockets.add(ws);
+          ws.on('close', () => remoteSockets.delete(ws));
+        }
+        handleConnection(ws, req);
+      });
+    });
+
+    return http;
+  };
   const wss = new WebSocketServer({
     noServer: true,
     maxPayload: MAX_MESSAGE_BYTES * 2,
   });
-  http.on('upgrade', (req: IncomingMessage, socket: Duplex, head: Buffer) => {
-    const url = (req.url ?? '').split('?')[0];
-    if (url !== wsPath) {
-      socket.destroy();
-      return;
-    }
-    wss.handleUpgrade(req, socket, head, (ws) => handleConnection(ws, req));
-  });
-
+  const http = listener();
+  let remote: Server | undefined;
+  function closeRemote() {
+    remote?.close();
+    remote?.closeAllConnections();
+    remote = undefined;
+    for (const ws of remoteSockets) ws.terminate();
+  }
   const port = await listenWithFallback(http, options.port ?? 0);
   log(`hive: hub listening on 127.0.0.1:${port}`);
 
@@ -1051,18 +1341,79 @@ export async function startHiveHub(
     port,
     urlToken: state.urlToken,
     hubFingerprint,
-    mintInvite(trust: TrustLevel): string {
-      const tokenId = makeInviteTokenId();
-      state.invites[tokenId] = {
-        trust,
-        expiresAt: Date.now() + INVITE_TTL_MS,
-      };
+    activity,
+    mintInvite,
+    managePeer,
+    revokeInvite(id) {
+      const key = Object.keys(state.invites).find(
+        (k) => shortHash(k, 16) === id,
+      );
+      if (!key) throw new Error('Invite was already used, revoked or expired.');
+      delete state.invites[key];
       saveState();
-      return tokenId;
+    },
+    setLocalPolicy(policy) {
+      trustPolicy = policy;
+    },
+    setPaused(paused) {
+      state.paused = paused;
+      saveState();
+      if (!paused) for (const id of conns.keys()) tryDeliver(id);
+    },
+    inspect() {
+      return {
+        paused: !!state.paused,
+        policy: trustPolicy,
+        deadLetters: dlq.size,
+        invites: Object.entries(state.invites)
+          .filter(([, v]) => v.expiresAt > Date.now())
+          .map(([key, v]) => ({
+            id: shortHash(key, 16),
+            trust: v.trust,
+            expiresAt: v.expiresAt,
+            localOnly: !!v.localOnly,
+          })),
+        shared: Object.values(objects)
+          .filter((r) => r.visibility === 'shared')
+          .map(({ id, name, type, status, lease }) => ({
+            id,
+            name,
+            type,
+            status:
+              type === 'resource' && lease && lease.expiresAt <= Date.now()
+                ? 'lease expired'
+                : status,
+            ...(lease && lease.expiresAt > Date.now()
+              ? { holder: lease.holder, expiresAt: lease.expiresAt }
+              : {}),
+          })),
+      };
     },
     listRoster: fullRoster,
+    async openRemote() {
+      if (remote) throw new Error('Remote listener already open');
+      const server = listener(true);
+      remote = server;
+      try {
+        const port = await listenWithFallback(server, 0);
+        if (remote !== server) {
+          server.close();
+          throw new Error('Exposure cancelled');
+        }
+        return port;
+      } catch (e) {
+        if (remote === server) closeRemote();
+        throw e;
+      }
+    },
+    closeRemote,
     async close(): Promise<void> {
       clearInterval(sweepTimer);
+      activity.flush();
+      clearInterval(watchdog);
+      closeRemote();
+      for (const ws of wss.clients) ws.terminate();
+      http.closeAllConnections();
       for (const conn of conns.values()) {
         try {
           conn.ws.close();
