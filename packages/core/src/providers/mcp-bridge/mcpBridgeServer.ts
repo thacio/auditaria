@@ -133,7 +133,12 @@ async function main() {
         callerFromMeta(request.params._meta),
       );
       return {
-        content: [{ type: 'text' as const, text: result.content }],
+        content: [
+          { type: 'text' as const, text: result.content },
+          ...(result.hiveNotice
+            ? [{ type: 'text' as const, text: result.hiveNotice }]
+            : []),
+        ],
         isError: result.isError,
       };
     } catch (e) {

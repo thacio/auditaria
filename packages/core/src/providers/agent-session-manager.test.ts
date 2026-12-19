@@ -9,13 +9,17 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ToolRegistry } from '../tools/tool-registry.js';
-import type { ProviderDriver } from './types.js';
+import { ProviderEventType, type ProviderDriver } from './types.js';
 import { AgentSessionManager } from './agent-session-manager.js';
+import type { AgentBridgeScope } from './mcp-bridge/agentBridgeContext.js';
 import { ToolExecutorServer } from './mcp-bridge/toolExecutorServer.js';
 import { resolveBridgeScriptPath } from './mcp-bridge/toolBridgeService.js';
 import { createProviderDriver } from './driverFactory.js';
 
-const { startServer, servers } = vi.hoisted(() => ({
+const { startServer, servers, registerAgent } = vi.hoisted(() => ({
+  registerAgent: vi.fn<(_id: string, scope: AgentBridgeScope) => () => void>(
+    () => vi.fn(),
+  ),
   startServer: vi.fn<() => Promise<number>>(),
   servers: [] as Array<{ stop: ReturnType<typeof vi.fn> }>,
 }));
@@ -33,7 +37,7 @@ vi.mock('./mcp-bridge/toolExecutorServer.js', () => ({
     getPort() {
       return this.port;
     }
-    registerAgent = vi.fn(() => vi.fn());
+    registerAgent = registerAgent;
     stop = vi.fn(() => {
       this.port = null;
     });
@@ -113,6 +117,55 @@ describe('AgentSessionManager bridge lifecycle', () => {
     } finally {
       vi.useRealTimers();
       vi.unstubAllEnvs();
+    }
+  });
+
+  it('wakes once after an initial turn, rechecks unread mail, and cancels a queued wake on kill', async () => {
+    vi.useFakeTimers();
+    try {
+      const turns: string[] = [];
+      const busy = deferred<void>();
+      vi.mocked(createProviderDriver).mockResolvedValue({
+        async *sendMessage(message: string) {
+          turns.push(message);
+          if (message === 'working') await busy.promise;
+          yield { type: ProviderEventType.Content, text: 'done' };
+        },
+        async interrupt() {},
+        getSessionId: () => 'test-session',
+        dispose: vi.fn(),
+        canResume: true,
+      });
+      const { id } = await manager.createSession({
+        provider: 'claude-cli',
+        mode: 'work',
+      });
+      const wake = registerAgent.mock.calls.at(-1)![1].hivePeer!.wake!;
+      wake(() => true);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(turns).toHaveLength(0);
+      const working = manager.sendMessage(
+        id,
+        'working',
+        new AbortController().signal,
+      );
+      wake(() => true);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(turns).toEqual(['working']);
+      busy.resolve();
+      await working;
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(turns).toHaveLength(2);
+      expect(turns[1]).toContain('hive_check');
+      wake(() => false);
+      await vi.advanceTimersByTimeAsync(31000);
+      expect(turns).toHaveLength(2);
+      wake(() => true);
+      manager.killSession(id);
+      await vi.advanceTimersByTimeAsync(31000);
+      expect(turns).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
     }
   });
 

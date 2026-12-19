@@ -49,6 +49,10 @@ export function getHiveConfigPath(): string {
   return path.join(getHiveInstanceDir(), 'config.json');
 }
 
+export function getHubLockPath(): string {
+  return path.join(os.homedir(), '.auditaria', 'hive', 'hub.lock');
+}
+
 /** Machine-wide hub state directory (the single relay host). */
 export function getHiveHubDir(): string {
   return path.join(os.homedir(), '.auditaria', 'hive', 'hub');

@@ -666,7 +666,9 @@ export class HiveWireClient extends EventEmitter {
 
   admin(
     op: AdminMsg['op'],
-    fields: Partial<Pick<AdminMsg, 'nickname' | 'trust' | 'localOnly'>> = {},
+    fields: Partial<
+      Pick<AdminMsg, 'nickname' | 'trust' | 'localOnly' | 'policy'>
+    > = {},
     timeoutMs = 15_000,
   ): Promise<AdminResultMsg> {
     return new Promise<AdminResultMsg>((resolve, reject) => {

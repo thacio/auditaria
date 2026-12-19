@@ -77,6 +77,7 @@ async function connectClient(
   opts: {
     passphrase?: string;
     temporary?: boolean;
+    project?: string;
     inviteToken?: string;
     identity?: ReturnType<typeof generateIdentityKeyPair> & { nodeId: string };
     autoAck?: boolean;
@@ -97,7 +98,10 @@ async function connectClient(
     },
     inviteToken: opts.inviteToken,
     temporary: opts.temporary,
-    getCard: () => makeCard(nickname, keys.nodeId),
+    getCard: () => ({
+      ...makeCard(nickname, keys.nodeId),
+      project: opts.project,
+    }),
   });
   clients.push(client);
   client.on('deliver', (msg: DeliverMsg) => {
@@ -412,7 +416,11 @@ describe('HiveHub', () => {
     const denied = await b.client.admin('trust', { nickname: 'alpha' });
     expect(denied.ok).toBe(false);
 
-    // Trusted peer promotes beta.
+    expect((await a.client.admin('trust', { nickname: 'beta' })).ok).toBe(
+      false,
+    );
+    h.delegate(a.nodeId, 'administrator');
+    // Only an explicitly delegated local administrator can promote beta.
     const promoted = await a.client.admin('trust', { nickname: 'beta' });
     expect(promoted.ok).toBe(true);
     await waitFor(
@@ -610,6 +618,48 @@ it('restricts local enrollment, revokes outstanding invites and denies remote ad
   });
   expect((await a.client.admin('invite', { trust: 'full' })).ok).toBe(false);
 });
+
+it('pairs a remote coordinator with a fixed project, restricts sponsorship and revokes the grant tree', async () => {
+  const h = await startHub();
+  const remote = { ...h, port: await h.openRemote() };
+  const lead = await connectClient(remote, 'lead', {
+    project: 'music',
+    inviteToken: h.mintInvite('full'),
+  });
+  const stranger = await connectClient(h, 'other', { project: 'music' });
+  expect(() => h.delegate(lead.nodeId, 'administrator')).toThrow(/local/);
+  h.delegate(lead.nodeId, 'coordinator');
+  const admin = lead.client.admin.bind(lead.client);
+  expect((await admin('pause')).ok).toBe(false);
+  expect((await admin('remove', { nickname: 'other' })).ok).toBe(false);
+  expect((await admin('invite')).data?.['localOnly']).toBe(true);
+  const inviteToken = String((await admin('sponsor')).data?.['token']);
+  const child = await connectClient(remote, 'trainer', {
+    inviteToken,
+    project: 'other',
+  });
+  const entry = () =>
+    h.listRoster().find((e) => e.card.nodeId === child.nodeId);
+  expect(entry()?.card.project).toBe('music');
+  child.client.updateCard({ project: 'fake', role: 'administrator' });
+  await waitFor(() => entry()?.card.role === 'administrator');
+  expect(entry()?.card.project).toBe('music');
+  expect((await child.client.admin('pause')).ok).toBe(false);
+  expect(() => h.delegate(child.nodeId, 'coordinator')).toThrow();
+  expect((await admin('untrust', { nickname: 'trainer' })).ok).toBe(true);
+  expect(entry()?.trust).toBe('consult');
+  expect((await admin('trust', { nickname: 'trainer' })).ok).toBe(true);
+  const pending = String((await admin('sponsor')).data?.['token']);
+  h.delegate(lead.nodeId);
+  expect(entry()).toBeUndefined();
+  expect(h.listRoster().some((e) => e.card.nodeId === stranger.nodeId)).toBe(
+    true,
+  );
+  expect((await admin('sponsor')).ok).toBe(false);
+  await expect(
+    connectClient(remote, 'revoked', { inviteToken: pending }),
+  ).rejects.toThrow(/invite/);
+}, 60000);
 
 it('hides disconnected workers, retains their key during a flap and expires it on cleanup', async () => {
   const h = await startHub('invite');

@@ -65,7 +65,12 @@ export async function serveMcp(
       extra.signal,
     );
     return {
-      content: [{ type: 'text', text: result.content }],
+      content: [
+        { type: 'text', text: result.content },
+        ...(result.hiveNotice
+          ? [{ type: 'text' as const, text: result.hiveNotice }]
+          : []),
+      ],
       isError: result.isError,
     };
   });

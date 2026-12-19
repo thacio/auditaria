@@ -18,6 +18,7 @@ export interface ToolExecuteRequest {
 }
 
 export interface ToolExecuteResponse {
+  hiveNotice?: string;
   content: string;
   isError: boolean;
   returnDisplay?: string; // AUDITARIA: Rich display data from tool execution (e.g., browser step JSON)

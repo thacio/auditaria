@@ -21,7 +21,14 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { hiveInstanceKey, checkPidLock, acquirePidLock } from './hivePaths.js';
+import {
+  hiveInstanceKey,
+  checkPidLock,
+  acquirePidLock,
+  getHubInfoPath,
+  getHiveHubDir,
+  getHubLockPath,
+} from './hivePaths.js';
 import { readJsonFile, writeJsonFile } from './HiveStore.js';
 import { shortHash } from './HiveCrypto.js';
 import {
@@ -297,6 +304,36 @@ export function reconnectUrls(
   )
     return [known];
   return local;
+}
+
+/** Resolve only the live host, without walking every other project's
+ * credentials or selecting a saved remote connection. */
+export function runningLocalHive(
+  requireAutomatic = false,
+): ShimConnection | undefined {
+  const info = readJsonFile<HubInfoFile>(getHubInfoPath());
+  if (
+    !info?.pid ||
+    (requireAutomatic && !info.automatic) ||
+    checkPidLock(getHubLockPath()) !== info.pid ||
+    !info.relayFingerprint ||
+    info.loopbackUrl !==
+      'http://127.0.0.1:' + info.port + '/' + info.urlToken ||
+    !hiveAddress(info.loopbackUrl)
+  )
+    return;
+  const host = readJsonFile<{ passphrase?: string; env?: boolean }>(
+    path.join(getHiveHubDir(), 'host.json'),
+  );
+  const env = envPassphrase();
+  const passphrase = env ?? (host?.env ? undefined : host?.passphrase);
+  if (!passphrase) return;
+  return {
+    url: info.loopbackUrl,
+    passphrase,
+    relayFingerprint: info.relayFingerprint,
+    persistPassphrase: !env,
+  };
 }
 
 export function discoverLocalHive(

@@ -1053,6 +1053,8 @@ export async function main() {
         const {
           initializeHiveConnector,
           autoConnectHive,
+          initializeAutomaticHive,
+          automaticHiveConnection,
           stopHiveIfRunning,
           controlHive,
         } = await import('./ui/commands/hiveCommand.js');
@@ -1071,16 +1073,29 @@ export async function main() {
                   await controlHive('start');
                 }
               : undefined,
+            argv.hive ? automaticHiveConnection : undefined,
           ),
         );
         initializeHiveConnector(config);
-        if (config.isInteractive()) void autoConnectHive(config);
         registerCleanup(async () => {
           registerHiveMcpBridge(undefined);
           await stopHiveIfRunning();
         });
-      } catch {
-        // Silent — autoconnect is best-effort
+        if (argv.hive) await initializeAutomaticHive(config);
+        else if (argv.hive !== false && config.isInteractive())
+          void autoConnectHive(config);
+      } catch (error) {
+        if (argv.hive) {
+          const message =
+            'Hive startup failed. ' +
+            (error instanceof Error ? error.message : 'Check /hive status.');
+          startupWarnings.push({
+            id: 'hive-startup',
+            message,
+            priority: WarningPriority.High,
+          });
+          debugLogger.error(message);
+        }
       }
     }
     // AUDITARIA_HIVE_FEATURE_END

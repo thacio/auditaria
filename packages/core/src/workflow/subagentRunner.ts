@@ -82,6 +82,7 @@ export const LEAF_EXCLUDED_TOOLS = new Set([
   'collaborative_writing',
   'context_management',
   'hive_connect',
+  'hive_manage',
   'hive_send',
   'hive_status',
   'hive_check',

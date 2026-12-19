@@ -11,7 +11,6 @@
 //   untrust | remove | deliver | leave | stop
 
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
 import {
   type SlashCommand,
@@ -33,6 +32,7 @@ import {
 import {
   getHiveHubDir,
   getHubInfoPath,
+  getHubLockPath,
   checkPidLock,
   acquirePidLock,
   releasePidLock,
@@ -57,6 +57,8 @@ import {
   shortHash,
 } from '../../services/hive/HiveCrypto.js';
 import {
+  type ShimConnection,
+  runningLocalHive,
   discoverLocalHive,
   formatDiscovery,
   peekJsonlPending,
@@ -77,10 +79,6 @@ let starting: Promise<void> | undefined;
 //  - HUB lock (machine-wide): only one node hosts the relay at a time.
 function getInstanceLockPath(): string {
   return path.join(getHiveInstanceDir(), 'instance.lock');
-}
-
-function getHubLockPath(): string {
-  return path.join(os.homedir(), '.auditaria', 'hive', 'hub.lock');
 }
 
 // Lock primitives live in hivePaths.ts (shared with the hive-mcp shim).
@@ -110,6 +108,7 @@ function composeInvite(baseUrl: string, passphrase: string, token?: string) {
 // -------------------------------------------------------------------
 
 /** Publish loopback immediately. Never re-open Internet access on launch. */
+let automatic = false;
 function startHubOnly(): Promise<void> {
   if (starting) return starting;
   starting = startLocalHub().finally(() => {
@@ -155,6 +154,9 @@ async function startLocalHub(): Promise<void> {
     passphrase,
     port: saved.hub?.port ?? HIVE_HUB_BASE_PORT,
     trustPolicy: saved.trustPolicy ?? 'open',
+    control: async (action, policy) => {
+      await controlHive(action, policy);
+    },
   });
   activeHub = hub;
   writeJsonFile(hostPath, {
@@ -171,6 +173,7 @@ async function startLocalHub(): Promise<void> {
       urlToken: hub.urlToken,
       port: hub.port,
       pid: process.pid,
+      automatic,
       startedAt,
       relayFingerprint: hub.hubFingerprint,
     } satisfies HubInfoFile);
@@ -327,19 +330,35 @@ export function hiveOverview() {
     ...hub?.inspect(),
     activity: hub?.activity.summary(),
     peers:
-      hub?.listRoster().map(({ card, online, trust, queued, temporary }) => ({
-        id: card.nodeId,
-        nickname: card.nickname,
-        project: card.project,
-        role: card.role,
-        provider: card.provider,
-        machine: card.machine,
-        status: card.status,
-        online,
-        trust,
-        queued,
-        temporary: !!temporary,
-      })) ?? [],
+      hub
+        ?.listRoster()
+        .map(
+          ({
+            card,
+            online,
+            trust,
+            queued,
+            temporary,
+            authority,
+            sponsoredBy,
+            remote,
+          }) => ({
+            authority,
+            sponsoredBy,
+            remote,
+            id: card.nodeId,
+            nickname: card.nickname,
+            project: card.project,
+            role: card.role,
+            provider: card.provider,
+            machine: card.machine,
+            status: card.status,
+            online,
+            trust,
+            queued,
+            temporary: !!temporary,
+          }),
+        ) ?? [],
   };
 }
 
@@ -421,6 +440,15 @@ export async function controlHive(
       }
       case 'revoke':
         hub.revokeInvite(id);
+        break;
+      case 'grant-coordinator':
+        hub.delegate(id, 'coordinator');
+        break;
+      case 'grant-admin':
+        hub.delegate(id, 'administrator');
+        break;
+      case 'revoke-role':
+        hub.delegate(id);
         break;
       case 'trust':
       case 'untrust':
@@ -698,6 +726,10 @@ async function inviteAction(
         trust,
         localOnly: local,
       });
+      if (!local && res['localOnly'])
+        throw new Error(
+          'Remote invitations require a local administrator or the host.',
+        );
       token = String(res['token'] ?? '');
       if (!token)
         return msg('error', 'The relay did not return an invite token.');
@@ -927,11 +959,17 @@ function makeTrustAction(op: 'trust' | 'untrust' | 'remove') {
     args: string,
   ): Promise<void | SlashCommandActionReturn> => {
     const service = getActiveHiveService();
-    if (!service) return msg('error', 'The hive is not running.');
+    if (!service && !activeHub) return msg('error', 'The hive is not running.');
     const nickname = args.trim();
     if (!nickname) return msg('error', `Usage: /hive ${op} <nickname>`);
     try {
-      await serviceAdmin(service, op, { nickname });
+      if (activeHub) {
+        const entry = activeHub
+          .listRoster()
+          .find(({ card }) => card.nickname === nickname);
+        if (!entry) throw new Error('Unknown peer.');
+        activeHub.managePeer(op, entry.card.nodeId);
+      } else if (service) await serviceAdmin(service, op, { nickname });
       const text =
         op === 'trust'
           ? `${nickname} is now trusted hive-wide (state-changing tools run hands-free for it).`
@@ -1200,7 +1238,7 @@ export async function autoConnectHive(config: Config): Promise<void> {
   // Hosting and participating are independent intents: `hub` says re-host
   // the relay; `joined` (grandfathered true when undefined, for configs
   // predating the start/join split) says re-enroll as a peer.
-  const wantHub = !!saved.hub;
+  const wantHub = !!saved.hub && !activeHub;
   const wantJoin = !!saved.url && saved.joined !== false;
   if (!wantHub && !wantJoin) return;
   const gotHubLock = wantHub && acquirePidLock(getHubLockPath());
@@ -1230,8 +1268,90 @@ export async function autoConnectHive(config: Config): Promise<void> {
   }
 }
 
+/** --hive is a per-launch opt-in. A paired gateway never creates a
+ * competing local relay if its remote host is momentarily unreachable. */
+export async function initializeAutomaticHive(config: Config): Promise<void> {
+  automatic = true;
+  if (starting) await starting;
+  if (activeHub || getActiveHiveService()) return;
+  const saved = loadHiveConfig();
+  const remote =
+    saved.joined && !saved.hub && saved.url && /^(https|wss):/.test(saved.url);
+  if (remote && saved.autoconnect === false)
+    throw new Error(
+      'Remote membership is stopped. Rejoin explicitly or use a separate instance for local hosting.',
+    );
+  if (remote) {
+    await autoConnectHive(config);
+    if (!getActiveHiveService())
+      throw new Error(
+        'Cannot resume the paired Hive. Check the instance lock and saved credentials.',
+      );
+    return;
+  }
+  if (!checkPidLock(getHubLockPath())) {
+    const result = await startAction();
+    if (
+      result.type === 'message' &&
+      result.messageType === 'error' &&
+      !checkPidLock(getHubLockPath())
+    )
+      throw new Error(result.content);
+  }
+  // A concurrent launcher may hold the lock while deriving keys.
+  for (let n = 0; n < 150; n++) {
+    const local = runningLocalHive();
+    if (local) {
+      if (
+        saved.joined &&
+        saved.autoconnect !== false &&
+        saved.url &&
+        preferLocalUrl(saved.url) === local.url
+      )
+        await autoConnectHive(config);
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error(
+    'Local relay has no usable discovery record. Check /hive status and the host passphrase.',
+  );
+}
+
+export async function automaticHiveConnection(): Promise<
+  ShimConnection | undefined
+> {
+  const service = getActiveHiveService();
+  const saved = loadHiveConfig();
+  if (service && !activeHub && saved.url && /^(https|wss):/.test(saved.url)) {
+    const passphrase = effectivePassphrase(saved);
+    if (
+      !passphrase ||
+      !saved.relayFingerprint ||
+      service.getConnectionState() !== 'online'
+    )
+      return;
+    const self = service
+      .getRoster()
+      .find((e) => e.card.nodeId === saved.nodeId);
+    if (self?.authority !== 'coordinator') return;
+    const grant = await service.admin('sponsor');
+    const inviteToken = grant['token'];
+    if (typeof inviteToken !== 'string') return;
+    return {
+      url: saved.url,
+      passphrase,
+      inviteToken,
+      relayFingerprint: saved.relayFingerprint,
+      persistPassphrase: !!saved.passphrase,
+    };
+  }
+  return runningLocalHive();
+}
+
 /** Stops hive components if running. Called during app cleanup. */
 export async function stopHiveIfRunning(): Promise<void> {
+  automatic = false;
   registerHiveConnector(undefined);
   await teardown();
   releaseFileLock();

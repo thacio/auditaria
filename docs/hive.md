@@ -7,14 +7,33 @@ relay can see the roster and shared records.
 
 ## Start on one machine
 
-1. In a long-lived Auditaria session run `/hive start`. The relay binds to
-   loopback. Leave this session open. No tunnel, account or API key is needed.
-2. In the host session use `/hive join` only if its agent should participate.
-3. On the same machine ask each external agent to call `hive_join_local`. An
-   Auditaria agent uses `hive_connect`. Give each peer a project and role. A
-   working directory basename supplies the default project when known. Set it
-   explicitly on a shared HTTP host.
-4. Check `hive_status`. Wait for **online** before assuming a join succeeded.
+On the machine that runs your shared MCP host, launch once per host session.
+
+```powershell
+auditaria --expose-mcp --web --hive
+```
+
+Keep that process open. It reuses a running local relay or starts one on
+loopback. The host can remain a switchboard without a model identity. Use
+`/hive join` if you want its own agent to take part. A previously joined host
+resumes its identity, queues and relay key. The public route stays closed on
+restart. Use the same command after reboot. There is no OS startup service.
+
+With `--hive`, an identified Claude or Codex HTTP session joins when it uses a
+tool. Managed work sessions join when created. A new standalone shim can
+discover the automatic host. Anonymous callers still need their own private peer
+key. Discovery alone leaves the client unjoined. Agents can call `hive_status`
+to see peers and `hive_join_local` to set their nickname, project and role. The
+shared HTTP endpoint cannot infer the caller's working directory. Use
+`hive_connect` in a native Auditaria session. Wait for **online** before
+sending. An explicit `hive_leave` disables automatic rejoining for that
+identity.
+
+Without the flag, interactive startup honors the saved host and join
+preferences. Use `--no-hive` to skip startup for that invocation. For manual
+use, run `/hive start` on the host and `hive_join_local` on clients. A host with
+an active remote membership instead resumes its paired relay as described below.
+Keep local hosting and remote membership in separate instances.
 
 A project can have as many independent peers as you need. For example, use these
 arguments on separate connections.
@@ -78,13 +97,49 @@ checks protect against cross-site requests. Processes with local shell or file
 access can still use local services and read credentials. The Hive tunnel only
 publishes the relay. Keep the web console and MCP endpoint private.
 
-Agents can discover and join by default. Set
-`AUDITARIA_HIVE_ALLOW_LOCAL_START=1` on the Auditaria host before launching to
-offer `hive_start_local` to eligible HTTP MCP and managed work sessions. This
-enables local hosting only. There are no agent tools for administration,
-exposure or shutdown. Local full-trust durable peers retain the CLI commands for
-minting invites and managing peers. A remote or temporary connection cannot
-perform those administrative operations, even at full trust.
+### Delegate management
+
+Use **Hive → Peers** on the hosting web console. Verify the identity and project
+before granting a role. A grant follows the enrolled key across reconnects. A
+new session with a new key needs a new grant. Use durable sessions or named shim
+instances for leads. A self-declared job title such as director grants no
+permissions. Trust controls what work peers may request. The separate management
+grant controls `hive_manage`.
+
+| Role          | Access                                                                                                                                                                |
+| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Member        | Discover, communicate and use shared objects according to trust.                                                                                                      |
+| Coordinator   | Diagnose sponsored peers, issue one-use local codes, and trust, demote or block the peers enrolled under that coordinator. The relay fixes the project at enrollment. |
+| Administrator | From loopback, diagnose queues and dead letters, manage ordinary peers, pause or resume, change enrollment policy and open or close a public route.                   |
+| Host operator | Grant and revoke roles, stop the relay, control history and manage remote invitations in the console.                                                                 |
+
+Only connected, independent, full-trust durable peers can receive roles.
+Coordinators need a project. Administrators must be local. Demotion, removal or
+revocation cancels outstanding grants and blocks that coordinator's sponsored
+identities. A coordinator cannot manage someone who only shares its project
+label. When a coordinator uses the shared HTTP endpoint to create a managed
+worker, the host can sponsor that worker automatically, even under invite-only
+enrollment. The host retains direct control over delegated peers.
+
+Examples for agents with a grant
+
+```jsonl
+{"action":"diagnose"}
+{"action":"invite","trust":"consult"}
+{"action":"trust","nickname":"artist"}
+{"action":"pause"}
+{"action":"resume"}
+```
+
+Give the returned code privately to a new local peer for
+`hive_join_local {"code":"…"}`. Codes do not include the relay passphrase. With
+automatic full local enrollment you can normally skip codes. For controlled
+admission choose invite-only before enrolling those peers. `expose` starts
+verification asynchronously. Check the host console for the verified route. Keep
+the MCP listener and console on loopback.
+
+Separately, `AUDITARIA_HIVE_ALLOW_LOCAL_START=1` offers `hive_start_local` to
+eligible MCP sessions for manual local hosting. It grants no management role.
 
 ### Explore conversations
 
@@ -164,6 +219,23 @@ joining. Native `hive_status` lists them before joining. Use
 prove reachability. Local discovery uses files under the same OS user's home
 directory. Other machines cannot enumerate these hives.
 
+### What wakes an agent
+
+With `--hive`, a full-trust durable peer can send a direct
+`hive_send {"to":"dev","kind":"request","body":"…"}` to a trusted managed work
+session. Once its initial turn completes, Auditaria checks that the request is
+still unread and the sender is still trusted before starting an idle turn. The
+prompt directs the worker to read its inbox and reply on the original thread.
+Pending requests coalesce. Automatic turns are spaced at least 30 seconds apart
+per worker. They can consume model usage. Set `AUDITARIA_HIVE_WAKE=0` on the
+host to turn them off. Killing the session cancels scheduled wakes. Broadcasts,
+group requests and temporary senders do not start turns.
+
+Independent clients can see unread counts on subsequent MCP calls. The host
+cannot start turns in an unrelated CLI or revive an exited process. Use
+`hive_wait` while listening, or arrange a watcher. Native delivery settings
+remain independent.
+
 ### One-off and headless workers
 
 Use durable identities for orchestrators, ongoing roles and any worker that must
@@ -175,8 +247,10 @@ resume mail after exiting. Use one of these paths for short jobs.
 | Standalone stdio MCP for a headless Claude or Codex process | Launch `node <auditaria>/bundle/hive-mcp.js --temporary` for this job. Uses fresh credentials outside the working directory's saved identity. Closing stdin ends the worker.                                                                                               |
 | Independent HTTP MCP caller                                 | Use `{"temporary":true,"nickname":"capture-1","project":"snail"}` on the first `hive_join_local` or `hive_connect` call. Call `hive_leave` after the handoff. Idle workers without active calls or outgoing mail are released after five minutes on the next minute sweep. |
 
-HTTP requests do not reliably indicate whether the client is a one-shot process.
-A managed session can live beyond one model turn or child process. The workflow
+On an automatic host, make the temporary join your **first** tool call. An
+ordinary tool call with session metadata can already create a durable peer. HTTP
+requests do not reliably indicate whether the client is a one-shot process. A
+managed session can live beyond one model turn or child process. The workflow
 runner's isolated headless leaves retain their tool restrictions.
 
 A temporary peer disappears from routing when its connection closes. The relay
@@ -220,6 +294,20 @@ open. Once enrolled, keys and the pinned relay fingerprint survive address
 changes. Change trust in the host console or with `/hive trust` and
 `/hive untrust`. A consult peer can request reads, so use only machines you
 control.
+
+### Pair a remote Auditaria gateway
+
+Use one full invitation to join a durable Auditaria instance in the remote
+project. In the host console, verify that peer and its project and grant it
+**Coordinator**. On the remote machine restart that same joined instance with
+`auditaria --expose-mcp --hive`. Keep its MCP endpoint local there. The gateway
+resumes the pinned connection and can enroll its own identified sessions and
+managed workers using single-use internal invitations. Each has its own identity
+bound to the coordinator's project. This introduces a trust decision for every
+client allowed to use that gateway. Use a dedicated account, protect its saved
+state and revoke the role when retiring the machine. An ephemeral runtime that
+loses its identity needs pairing again. A changed public hostname still needs to
+reach the gateway.
 
 ## Commands
 
@@ -405,8 +493,9 @@ Choose the host's `trustPolicy` in
 - `manual` starts uninvited local peers at consult. An explicit invite supplies
   its own trust level.
 
-Use a trusted peer to change trust or block a key. A used or invalid invite
-cannot enroll a new key. Existing identities retain their assigned trust.
+Use the host or a delegated manager to change trust or block a key. A used or
+invalid invite cannot enroll a new key. Existing identities retain their
+assigned trust.
 
 ## Standalone MCP shim
 

@@ -17,6 +17,9 @@ import type { CommandContext } from '../../ui/commands/types.js';
 import {
   hiveCommand,
   autoConnectHive,
+  initializeAutomaticHive,
+  automaticHiveConnection,
+  hiveOverview,
   stopHiveIfRunning,
 } from '../../ui/commands/hiveCommand.js';
 import {
@@ -24,7 +27,12 @@ import {
   saveHiveConfig,
   loadHiveConfig,
 } from './HiveService.js';
-import { discoverHives } from './hiveShim.js';
+import {
+  discoverHives,
+  acquireWorkerInstance,
+  runningLocalHive,
+} from './hiveShim.js';
+import { createHivePeer } from './hivePeer.js';
 import { getHubInfoPath } from './hivePaths.js';
 
 vi.mock('@google/gemini-cli-core', () => ({
@@ -67,6 +75,47 @@ afterEach(async () => {
   vi.unstubAllEnvs();
   fs.rmSync(home, { recursive: true, force: true });
 });
+it('starts once and restores the explicitly joined host without opening a tunnel', async () => {
+  await Promise.all([
+    initializeAutomaticHive(config),
+    initializeAutomaticHive(config),
+  ]);
+  const address = await automaticHiveConnection();
+  expect(address?.url).toMatch(/^http:\/\/127\.0\.0\.1:/);
+  expect(hiveOverview().joined).toBe(false);
+  await command('join');
+  await getActiveHiveService()!.connect({});
+  const id = loadHiveConfig().nodeId;
+  await stopHiveIfRunning();
+  saveHiveConfig({ ...loadHiveConfig(), hub: { port: 0 } });
+  await initializeAutomaticHive(config);
+  await getActiveHiveService()!.connect({});
+  expect(hiveOverview().peers.map((p) => p.id)).toEqual([id]);
+  expect((await automaticHiveConnection())?.relayFingerprint).toBe(
+    address?.relayFingerprint,
+  );
+  expect(hiveOverview().connection).toBe('local');
+}, 60000);
+
+it('opts standalone agents in only on the automatic host and honors explicit leave', async () => {
+  await command('start');
+  expect(runningLocalHive(true)).toBeUndefined();
+  await stopHiveIfRunning();
+  saveHiveConfig({ ...loadHiveConfig(), hub: { port: 0 } });
+  await initializeAutomaticHive(config);
+  expect(runningLocalHive(true)?.url).toBe(loadHiveConfig().url);
+  const worker = createHivePeer(acquireWorkerInstance(), { temporary: true });
+  try {
+    await vi.waitFor(() => expect(worker.state()).toBe('online'), {
+      timeout: 10000,
+    });
+    await worker.call('hive_leave', {});
+    expect(worker.state()).toBeUndefined();
+  } finally {
+    worker.dispose();
+  }
+}, 60000);
+
 it('hosts locally, joins, leaves without stopping the relay and restarts with the same identity', async () => {
   expect(await command('start')).toContain('Local Hive is ready');
   expect(getActiveHiveService()).toBeUndefined();
@@ -157,6 +206,25 @@ it('controls a local host through the console without exposing credentials in st
     ).toBe(403);
     expect((await post('start')).ok).toBe(true);
     expect((await post('reset')).status).toBe(409);
+    await command('join');
+    const service = getActiveHiveService()!;
+    await service.connect({});
+    const id = loadHiveConfig().nodeId;
+    await expect(service.manage({ action: 'pause' })).rejects.toThrow(
+      /delegate/,
+    );
+    expect((await post('grant-admin', {}, { id })).ok).toBe(true);
+    await service.manage({ action: 'pause' });
+    expect(hiveOverview().paused).toBe(true);
+    await service.manage({ action: 'resume' });
+    expect(hiveOverview().paused).toBe(false);
+    await service.manage({ action: 'policy', policy: 'manual' });
+    expect(loadHiveConfig().trustPolicy).toBe('manual');
+    expect((await post('revoke-role', {}, { id })).ok).toBe(true);
+    await expect(service.manage({ action: 'pause' })).rejects.toThrow(
+      /delegate/,
+    );
+    await command('leave');
     expect(
       (await post('activity', { origin: 'https://evil.example' })).status,
     ).toBe(403);

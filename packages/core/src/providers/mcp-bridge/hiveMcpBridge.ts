@@ -15,10 +15,21 @@ export interface ManagedHivePeer {
   id: string;
   cwd: string;
   provider: string;
+  nickname?: string;
+  parent?: ToolExecuteRequest['caller'];
+  wake?: (pending: () => boolean) => void;
 }
 
 export interface HiveMcpBridge {
   tools: BridgeableToolSchema[];
+  attach?(
+    caller?: ToolExecuteRequest['caller'],
+    managed?: ManagedHivePeer,
+  ): void;
+  notice?(
+    caller?: ToolExecuteRequest['caller'],
+    managed?: ManagedHivePeer,
+  ): string | undefined;
   execute(
     request: ToolExecuteRequest,
     managed?: ManagedHivePeer,

@@ -9,6 +9,8 @@
 // Shared types for the Auditaria Hive: envelope, agent card, wire protocol
 // and persisted config. See hive-mind-plan.md for the full design.
 
+import type { HIVE_MANAGE_ACTIONS } from '../../../../core/src/tools/hive-instructions.js';
+
 // -------------------------------------------------------------------
 // Constants
 // -------------------------------------------------------------------
@@ -163,7 +165,12 @@ export interface AgentCard {
   lastConsumedTs?: number;
 }
 
+export type HiveAuthority = 'coordinator' | 'administrator';
+
 export interface RosterEntry {
+  authority?: HiveAuthority;
+  sponsoredBy?: string;
+  remote?: boolean;
   temporary?: boolean;
   card: AgentCard;
   trust: TrustLevel;
@@ -288,6 +295,8 @@ export interface CardMsg {
       AgentCard,
       | 'status'
       | 'selfDescription'
+      | 'project'
+      | 'role'
       | 'provider'
       | 'capabilities'
       | 'exposesSubAgents'
@@ -318,14 +327,15 @@ export interface RosterMsg {
 }
 
 /**
- * Client → hub: hive-wide administration, honored only from trusted peers.
+ * Client → hub: delegation is checked against the authenticated enrollment.
  * 'invite' mints a single-use enrollment token with an embedded trust level.
  */
 export interface AdminMsg {
   localOnly?: boolean;
   t: 'admin';
   ref: string;
-  op: 'trust' | 'untrust' | 'remove' | 'invite';
+  op: (typeof HIVE_MANAGE_ACTIONS)[number] | 'sponsor';
+  policy?: TrustPolicy;
   nickname?: string;
   trust?: TrustLevel;
 }
@@ -448,6 +458,7 @@ export interface HiveNodeConfig {
  * address (token-matched, then fully re-authenticated) with no human action.
  */
 export interface HubInfoFile {
+  automatic?: boolean;
   relayFingerprint?: string;
   /** Public base invite URL — the current tunnel (or loopback fallback). */
   url: string;

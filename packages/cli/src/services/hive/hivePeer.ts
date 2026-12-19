@@ -13,11 +13,14 @@ import {
   routeInfo,
 } from './hiveDirectory.js';
 import * as os from 'node:os';
+import { manageHive } from './hiveManage.js';
 import * as path from 'node:path';
 // Import the dependency-free leaf: the shim must not load the core runtime.
 import {
   HIVE_CAPABILITIES_GUIDE,
   HIVE_OBJECT_DESCRIPTION,
+  HIVE_MANAGE_DESCRIPTION,
+  HIVE_MANAGE_SCHEMA,
 } from '../../../../core/src/tools/hive-instructions.js';
 import {
   CONSUME_STALE_MS,
@@ -43,6 +46,7 @@ import {
   rememberHiveAddress,
   reconnectUrls,
   formatDiscovery,
+  runningLocalHive,
   discoverLocalHive,
   envPassphrase,
   loadShimConfig,
@@ -90,6 +94,11 @@ interface ReplyWaiter {
 
 export const hivePeerTools = [
   {
+    name: 'hive_manage',
+    description: HIVE_MANAGE_DESCRIPTION,
+    inputSchema: HIVE_MANAGE_SCHEMA,
+  },
+  {
     name: 'hive_discover',
     description:
       'List local and saved Hive IDs without joining or exposing invite secrets.',
@@ -110,6 +119,10 @@ export const hivePeerTools = [
     inputSchema: {
       type: 'object',
       properties: {
+        code: {
+          type: 'string',
+          description: 'One-use local code for first enrollment, if required',
+        },
         hive: { type: 'string', description: 'Optional ID from hive_discover' },
         project: { type: 'string', description: 'Project label e.g. snail' },
         role: { type: 'string', description: 'Role e.g. marketing' },
@@ -346,6 +359,8 @@ export function createHivePeer(
     provider?: string;
     cwd?: string;
     bridge?: boolean;
+    automatic?: () => Promise<ShimConnection | undefined>;
+    wake?: (pending: () => boolean) => void;
     temporary?: boolean;
   } = {},
 ) {
@@ -368,6 +383,7 @@ export function createHivePeer(
   inbox.load();
   seen.load();
 
+  let disposed = false;
   let lastConsumedTs = 0;
   let client: HiveWireClient | undefined;
   const outbox = new HiveOutbox(inst.dir, (message) =>
@@ -456,6 +472,36 @@ export function createHivePeer(
     });
     seen.add(env.id);
     c.ack(env.id, 'delivered');
+    if (
+      args.wake &&
+      env.kind === 'request' &&
+      env.to === cfg.nodeId &&
+      !waitResolvers.size &&
+      env.from !== cfg.nodeId &&
+      fromEntry?.trust === 'full' &&
+      !fromEntry.temporary
+    ) {
+      args.wake(() => {
+        if (
+          disposed ||
+          client !== c ||
+          !c.isOnline() ||
+          c.getTrust() !== 'full'
+        )
+          return false;
+        expireInbox();
+        return (
+          c
+            .getRoster()
+            .some(
+              (e) =>
+                e.card.nodeId === env.from &&
+                e.trust === 'full' &&
+                !e.temporary,
+            ) && inbox.entries().some(({ value }) => value.env.id === env.id)
+        );
+      });
+    }
     if (isReplyKind) for (const resolve of waitResolvers) resolve();
   };
 
@@ -580,17 +626,23 @@ export function createHivePeer(
   // Sources, strongest first: registration args (legacy) → saved instance
   // config → machine-local hub discovery + env passphrase. hive_leave sets
   // autojoin=false, which only explicit args override.
-  const startupConn = resolveShimConnection({
-    argUrl: args.url,
-    argPassphrase: args.passphrase,
-    argPassphraseFromEnv: args.passphraseFromEnv,
-    argInvite: args.invite,
-    cfg,
-    envPass: envPassphrase(),
-    hubInfo: readJsonFile<HubInfoFile>(getHubInfoPath()),
-  });
+  const hubInfo = readJsonFile<HubInfoFile>(getHubInfoPath());
+  const startupConn =
+    resolveShimConnection({
+      argUrl: args.url,
+      argPassphrase: args.passphrase,
+      argPassphraseFromEnv: args.passphraseFromEnv,
+      argInvite: args.invite,
+      cfg,
+      envPass: envPassphrase(),
+      hubInfo: args.automatic && !cfg.url ? undefined : hubInfo,
+    }) ??
+    (!args.bridge && !cfg.url && hubInfo?.automatic
+      ? runningLocalHive(true)
+      : undefined);
   if (startupConn && (cfg.autojoin !== false || !!args.url)) {
     cfg.url = startupConn.url;
+    cfg.relayFingerprint ??= startupConn.relayFingerprint;
     if (startupConn.persistPassphrase) cfg.passphrase = startupConn.passphrase;
     else delete cfg.passphrase;
     cfg.autojoin = true;
@@ -624,6 +676,8 @@ export function createHivePeer(
           ...routeInfo(c),
           entry.online ? c.status : 'offline',
           `trust=${entry.trust}`,
+          `authority=${entry.authority ?? 'member'}`,
+          `id=${c.nodeId.slice(-10)}`,
           c.machine ? `machine=${c.machine}` : undefined,
           c.provider ? `provider=${c.provider}` : undefined,
           // AUDITARIA_HIVE_FEATURE: advisory presence — mirror HiveService.
@@ -693,10 +747,9 @@ export function createHivePeer(
     lastConsumedTs = Date.now();
     client?.updateCard({ lastConsumedTs });
     const hasMore = inbox.size > 0;
-    // AUDITARIA_HIVE_FEATURE: foreign clients are pull-only — surface that + the
-    // remaining count at the top of every hive_check/hive_wait result too (not
-    // just hive_status), so the AI always knows its state whenever it looks.
-    const header = `Hive delivery: PULL-ONLY (foreign client) | ${inbox.size} pending — nothing is pushed; keep calling hive_check/hive_wait to receive.`;
+    const header = args.wake
+      ? `Hive delivery | ${inbox.size} pending. Trusted direct requests can wake you when idle. Use hive_check to read other mail.`
+      : `Hive delivery: PULL-ONLY (foreign client) | ${inbox.size} pending — nothing is pushed; keep calling hive_check/hive_wait to receive.`;
     if (drained.length === 0) {
       return {
         text: `${header}\nNo pending hive messages. ${formatRosterLine()}`,
@@ -969,7 +1022,9 @@ export function createHivePeer(
         case 'hive_join_local': {
           const conn = a['hive']
             ? discoverLocalHive(undefined, undefined, String(a['hive']))
-            : (discoverLocalHive() ?? resolveLocalConnection());
+            : !a['code'] && args.automatic && !cfg.url
+              ? await args.automatic()
+              : (discoverLocalHive() ?? resolveLocalConnection());
           if (!conn) {
             return text(
               'No hive found on this machine — no running hub and no locally saved hive connection. ' +
@@ -977,6 +1032,12 @@ export function createHivePeer(
                 'lives on another machine — ask them for the invite line (/hive invite) and call hive_connect with it.',
               true,
             );
+          }
+          const code = a['code'];
+          if (typeof code === 'string') {
+            if (!/^https?:\/\/(127\.0\.0\.1|localhost):/.test(conn.url))
+              return text('An enrollment code requires a local relay.', true);
+            conn.inviteToken = code;
           }
           const r = await joinAndReport(conn, a, { local: true });
           return text(r.t, r.isError);
@@ -1015,8 +1076,11 @@ export function createHivePeer(
               }
             }
           } else {
-            // No invite: saved credentials, else local discovery.
-            conn = resolveLocalConnection();
+            // A paired gateway must sponsor the first enrollment.
+            conn =
+              args.automatic && !cfg.url
+                ? await args.automatic()
+                : resolveLocalConnection();
             if (!conn) {
               return text(
                 'No saved hive credentials and no hive found on this machine. Ask the user for an ' +
@@ -1028,6 +1092,9 @@ export function createHivePeer(
           const r = await joinAndReport(conn, a, { local: !inviteRaw });
           return text(r.t, r.isError);
         }
+        case 'hive_manage':
+          if (!client) return text(notJoinedText(), true);
+          return text(await manageHive(client, a));
         case 'hive_status': {
           expireInbox();
           if (!client) return text(notJoinedText() + '\n' + formatDiscovery());
@@ -1043,7 +1110,9 @@ export function createHivePeer(
               : '';
           return text(
             // AUDITARIA_HIVE_FEATURE: foreign clients are pull-only.
-            `Delivery: this foreign client is PULL-ONLY — nothing is pushed; call hive_check/hive_wait to receive.\n` +
+            (args.wake
+              ? 'Trusted direct requests can start an idle worker turn. Read mail with hive_check.\n'
+              : 'Delivery: this foreign client is PULL-ONLY — call hive_check/hive_wait to receive.\n') +
               `You are "${client.getNickname() ?? cfg.nickname}" (${client.getTrust() ?? '?'}), instance "${inst.key}", hive at ${host}, unread: ${inbox.size}${offlineNote}\n` +
               `${monitoringHint()}\n` +
               `${formatRosterLine()}\n` +
@@ -1343,6 +1412,32 @@ export function createHivePeer(
   }
   return {
     call,
+    async sponsor(conn: ShimConnection) {
+      if (
+        !client?.isOnline() ||
+        !conn.relayFingerprint ||
+        cfg.relayFingerprint !== conn.relayFingerprint ||
+        client.getRoster().find((e) => e.card.nodeId === cfg.nodeId)
+          ?.authority !== 'coordinator'
+      )
+        return conn;
+      const grant = await client.admin('sponsor');
+      const token = grant.data?.['token'];
+      if (!grant.ok || typeof token !== 'string')
+        throw new Error(grant.error ?? 'Cannot enroll this worker.');
+      return { ...conn, inviteToken: token };
+    },
+    async autoJoin() {
+      if (disposed || cfg.autojoin === false || !args.automatic) return;
+      if (client) {
+        if (!client.isOnline() && client.getState() !== 'stopped')
+          await waitForAuth(client, 15000);
+        return;
+      }
+      const conn = await args.automatic();
+      if (!disposed && conn && !client)
+        await joinAndReport(conn, {}, { local: true });
+    },
     sending: () => outbox.size > 0,
     instructions: args.temporary
       ? 'Temporary worker. Use hive_join_local or hive_connect. Check mail with hive_check or hive_wait. Send results to a durable teammate before exit. ' +
@@ -1350,7 +1445,9 @@ export function createHivePeer(
       : SERVER_INSTRUCTIONS,
     state: () => client?.getState(),
     pending: () => inbox.entries(),
+    unread: () => inbox.size,
     dispose() {
+      disposed = true;
       client?.stop();
       for (const resolve of waitResolvers) resolve();
       client = undefined;

@@ -87,6 +87,10 @@ export class ToolExecutorServer {
 
   registerAgent(id: string, scope: AgentBridgeScope): () => void {
     this.scopes.set(id, scope);
+    if (scope.hivePeer && this.peerTools(scope).length) {
+      scope.hivePeer.parent = bridgeContext.getStore()?.hiveParent;
+      this.hive?.attach?.(undefined, scope.hivePeer);
+    }
     return () => {
       this.scopes.delete(id);
       if (scope.hivePeer) this.hive?.release(scope.hivePeer.id);
@@ -450,10 +454,19 @@ export class ToolExecutorServer {
       request.callId && tool.name === STRUCTURED_OUTPUT_TOOL_NAME
         ? { ...request.params, [CALL_ID_PARAM]: request.callId }
         : request.params;
-    return bridgeContext.run(
-      { project: scope?.project, caller: scope?.caller() ?? request.caller },
+    const peer =
+      (http || scope) && this.peerTools(scope).length ? this.hive : undefined;
+    peer?.attach?.(request.caller, scope?.hivePeer);
+    const result = await bridgeContext.run(
+      {
+        project: scope?.project,
+        caller: scope?.caller() ?? request.caller,
+        hiveParent: http && !scope ? request.caller : undefined,
+      },
       () => this.executeTool(tool, params),
     );
+    const notice = peer?.notice?.(request.caller, scope?.hivePeer);
+    return notice ? { ...result, hiveNotice: notice } : result;
   }
 
   private async executeTool(

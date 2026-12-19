@@ -118,6 +118,7 @@ export interface CliArgs {
   // AUDITARIA_TEAMS_END
   // AUDITARIA_EXPOSE_MCP
   exposeMcp: boolean | undefined;
+  hive?: boolean;
   mcpPort: number | undefined;
   resume: string | typeof RESUME_LATEST | undefined;
   sessionFile?: string | undefined;
@@ -488,6 +489,11 @@ export async function parseArguments(
         })
         // AUDITARIA_TEAMS_END
         // AUDITARIA_EXPOSE_MCP_START
+        .option('hive', {
+          type: 'boolean',
+          description:
+            'Start or reuse a local Hive and automatically enroll identified MCP sessions and managed workers. Use --no-hive to skip automatic startup.',
+        })
         .option('expose-mcp', {
           type: 'boolean',
           description:

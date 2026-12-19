@@ -142,6 +142,7 @@ const GATED_KINDS = new Set<string>(['edit', 'delete', 'move', 'execute']);
 /** Named tools additionally gated regardless of their declared kind. */
 const GATED_TOOL_NAMES = new Set([
   'hive_connect',
+  'hive_manage',
   'hive_object',
   'stagehand_browser',
   'external_agent_session',

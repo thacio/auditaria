@@ -187,6 +187,7 @@ export const CONVERT_TO_MARKDOWN_TOOL_NAME = 'convert_to_markdown';
 export const EXTERNAL_AGENT_SESSION_TOOL_NAME = 'external_agent_session';
 
 // AUDITARIA_HIVE_FEATURE - Auditaria Custom Feature
+export const HIVE_MANAGE_TOOL_NAME = 'hive_manage';
 export const HIVE_CONNECT_TOOL_NAME = 'hive_connect';
 export const HIVE_SEND_TOOL_NAME = 'hive_send';
 export const HIVE_STATUS_TOOL_NAME = 'hive_status';

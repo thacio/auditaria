@@ -30,6 +30,7 @@ export interface AgentBridgeScope {
 export const bridgeContext = new AsyncLocalStorage<{
   project?: AgentWorkspace;
   caller?: BridgeCaller;
+  hiveParent?: BridgeCaller;
 }>();
 
 /** Only use an explicit caller identifier. An MCP connection id, the host

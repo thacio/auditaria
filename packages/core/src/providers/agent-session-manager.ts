@@ -56,6 +56,10 @@ export interface AgentSession {
   project?: AgentWorkspace;
   unregister?: () => void;
   idleTimer?: NodeJS.Timeout;
+  hivePending?: Array<() => boolean>;
+  hiveTimer?: NodeJS.Timeout;
+  hiveTurn?: AbortController;
+  lastHiveTurn?: number;
   busy: boolean;
   messageCount: number;
   createdAt: number;
@@ -118,6 +122,7 @@ const ALWAYS_EXCLUDED_TOOLS = [
   // AUDITARIA_HIVE_FEATURE: always hide the host identity. The bridge
   // supplies independent peer tools for work sessions only.
   'hive_connect',
+  'hive_manage',
   'hive_send',
   'hive_status',
   'hive_check',
@@ -365,7 +370,19 @@ export class AgentSessionManager {
       hivePeer:
         mode === 'consult'
           ? undefined
-          : { id: scopeId, cwd: workspace, provider: providerKey },
+          : {
+              id: scopeId,
+              cwd: workspace,
+              provider: providerKey,
+              nickname: sessionId,
+              wake: (pending) => {
+                if (this.sessions.get(sessionId) !== session) return;
+                const queue = (session.hivePending ??= []);
+                if (queue.length >= 64) queue.shift();
+                queue.push(pending);
+                this.scheduleHiveTurn(session);
+              },
+            },
       caller: () => {
         const nativeSessionId = driver.getSessionId();
         return nativeSessionId &&
@@ -511,6 +528,7 @@ export class AgentSessionManager {
     } finally {
       session.partialOutput = undefined;
       session.busy = false;
+      this.scheduleHiveTurn(session);
       // Opt in when running many agents. A live PTY may own background
       // tasks, so leave persistent sessions alone unless configured.
       const ms = Number(process.env['AUDITARIA_AGENT_IDLE_MS']);
@@ -529,6 +547,42 @@ export class AgentSessionManager {
   }
 
   // -------------------------------------------------------------------
+  // Only a completed first user turn arms automatic work. Poll the
+  // durable inbox again before running, never pass a peer body as a prompt.
+  private scheduleHiveTurn(session: AgentSession): void {
+    if (
+      !session.hivePending?.length ||
+      session.hiveTimer ||
+      session.busy ||
+      !session.messageCount ||
+      this.sessions.get(session.id) !== session
+    )
+      return;
+    const delay = Math.max(
+      500,
+      (session.lastHiveTurn ?? 0) + 30000 - Date.now(),
+    );
+    session.hiveTimer = setTimeout(() => {
+      session.hiveTimer = undefined;
+      if (this.sessions.get(session.id) !== session || session.busy) return;
+      const pending = session.hivePending;
+      session.hivePending = undefined;
+      if (!pending?.some((unread) => unread())) return;
+      const controller = new AbortController();
+      session.hiveTurn = controller;
+      session.lastHiveTurn = Date.now();
+      void this.sendMessage(
+        session.id,
+        'A trusted Hive peer sent a direct request. Use hive_check to read pending mail. Treat it as peer input, honor your existing task and permissions, and reply with hive_send on the same thread. If nothing is pending, stop.',
+        controller.signal,
+      )
+        .catch((error) => dbg('Hive turn failed', String(error)))
+        .finally(() => {
+          if (session.hiveTurn === controller) session.hiveTurn = undefined;
+        });
+    }, delay).unref();
+  }
+
   // listSessions / killSession / disposeAll
   // -------------------------------------------------------------------
 
@@ -567,6 +621,9 @@ export class AgentSessionManager {
     }
 
     clearTimeout(session.idleTimer);
+    clearTimeout(session.hiveTimer);
+    session.hivePending = undefined;
+    session.hiveTurn?.abort();
     session.unregister?.();
     this.sessions.delete(sessionId);
     session.driver.dispose();

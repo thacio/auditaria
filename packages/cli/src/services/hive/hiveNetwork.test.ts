@@ -71,6 +71,30 @@ beforeEach(async () => {
         constructor: { Bridgeable: true },
         schema: { name: 'hive_connect' },
       },
+      {
+        name: 'delegate',
+        constructor: { Bridgeable: true },
+        schema: { name: 'delegate' },
+        buildAndExecute: async () => {
+          server.registerAgent('agent-team', {
+            caller: () => undefined,
+            excluded: new Set(),
+            hivePeer: {
+              id: 'agent-team',
+              nickname: 'artist',
+              provider: 'codex',
+              cwd: dir,
+            },
+          });
+          return { llmContent: 'opened' };
+        },
+      },
+      {
+        name: 'ordinary',
+        constructor: { Bridgeable: true },
+        schema: { name: 'ordinary' },
+        buildAndExecute: async () => ({ llmContent: 'unchanged' }),
+      },
     ],
   } as unknown as ToolRegistry;
   server = new ToolExecutorServer(registry, true);
@@ -106,9 +130,133 @@ function client(id: string | undefined, scope = '') {
     return {
       isError: reply.result.isError,
       text: reply.result.content[0].text,
+      notice: reply.result.content[1]?.text,
     };
   };
 }
+
+it('enrolls identified sessions on ordinary calls, keeps inboxes independent and wakes managed workers for direct requests', async () => {
+  registerHiveMcpBridge(() =>
+    createHivePeers(undefined, async () => discoverHives()[0]),
+  );
+  const lead = client(randomUUID());
+  expect((await client(undefined)('ordinary')).text).toBe('unchanged');
+  expect(hub.listRoster()).toHaveLength(0);
+  expect((await lead('ordinary')).text).toBe('unchanged');
+  await vi.waitFor(() => expect(hub.listRoster()).toHaveLength(1), {
+    timeout: 10000,
+  });
+  const leadName = hub.listRoster()[0].card.nickname;
+  expect((await lead('hive_status')).text).toContain(leadName);
+  const wake = vi.fn<(check: () => boolean) => void>();
+  const release = server.registerAgent('agent-auto', {
+    caller: () => undefined,
+    excluded: new Set(),
+    hivePeer: {
+      id: 'agent-auto',
+      nickname: 'dev',
+      provider: 'codex',
+      cwd: path.join(dir, 'snail'),
+      wake,
+    },
+  });
+  const dev = client(undefined, '/agent-auto');
+  await vi.waitFor(
+    () =>
+      expect(hub.listRoster().find((e) => e.temporary)?.card.nickname).toBe(
+        'dev',
+      ),
+    { timeout: 10000 },
+  );
+  const worker = hub.listRoster().find((e) => e.temporary)!;
+  expect(() => hub.delegate(worker.card.nodeId, 'administrator')).toThrow();
+  await lead('hive_send', {
+    to: '#snail',
+    kind: 'request',
+    body: 'group task',
+  });
+  await vi.waitFor(async () =>
+    expect((await dev('ordinary')).notice).toContain('unread'),
+  );
+  expect(wake).not.toHaveBeenCalled();
+  await lead('hive_send', { to: 'dev', kind: 'request', body: 'direct task' });
+  await vi.waitFor(() => expect(wake).toHaveBeenCalledOnce());
+  const pending = wake.mock.calls[0][0];
+  expect(pending()).toBe(true);
+  expect((await dev('hive_check')).text).toContain('direct task');
+  expect(pending()).toBe(false);
+  expect((await lead('ordinary')).notice ?? '').not.toContain('unread');
+  await dev('hive_leave');
+  await dev('ordinary');
+  expect((await dev('hive_status')).text).not.toContain(leadName);
+  release();
+  await lead('hive_leave');
+  await lead('ordinary');
+  expect((await lead('hive_status')).text).not.toContain('You are "');
+  await vi.waitFor(() =>
+    expect(hub.listRoster().filter((e) => e.online)).toHaveLength(0),
+  );
+}, 60000);
+
+it('sponsors managed work automatically for a delegated HTTP parent under invite-only enrollment', async () => {
+  registerHiveMcpBridge(() =>
+    createHivePeers(undefined, async () => discoverHives()[0]),
+  );
+  const lead = client(randomUUID());
+  await lead('hive_join_local', { nickname: 'lead', project: 'snail' });
+  const id = hub.listRoster()[0].card.nodeId;
+  hub.delegate(id, 'coordinator');
+  hub.setLocalPolicy('invite');
+  await vi.waitFor(async () =>
+    expect((await lead('hive_status')).text).toContain('authority=coordinator'),
+  );
+  expect((await lead('delegate')).text).toBe('opened');
+  await vi.waitFor(
+    () =>
+      expect(hub.listRoster().find((e) => e.temporary)).toMatchObject({
+        sponsoredBy: id,
+        card: { project: 'snail', nickname: 'artist' },
+        trust: 'full',
+      }),
+    { timeout: 10000 },
+  );
+  expect((await lead('hive_manage', { action: 'diagnose' })).text).toContain(
+    'artist',
+  );
+  expect(
+    (await lead('hive_manage', { action: 'remove', nickname: 'artist' }))
+      .isError,
+  ).toBe(false);
+  expect(hub.listRoster()).toHaveLength(1);
+}, 60000);
+
+it('allows scoped local enrollment without a passphrase in the tool result', async () => {
+  const lead = client(randomUUID());
+  await lead('hive_join_local', { nickname: 'lead', project: 'snail' });
+  expect((await lead('hive_manage', { action: 'invite' })).isError).toBe(true);
+  hub.delegate(hub.listRoster()[0].card.nodeId, 'coordinator');
+  hub.setLocalPolicy('invite');
+  const invite = await lead('hive_manage', { action: 'invite' });
+  expect(invite.text).not.toContain(pass);
+  const { code } = JSON.parse(invite.text) as { code: string };
+  const worker = client(randomUUID());
+  const join = await worker('hive_join_local', {
+    code,
+    nickname: 'developer',
+    project: 'other',
+  });
+  expect(join.text).toContain('Joined the hive');
+  expect(
+    hub.listRoster().find((e) => e.card.nickname === 'developer')?.card.project,
+  ).toBe('snail');
+  expect(
+    (await lead('hive_manage', { action: 'trust', nickname: 'developer' }))
+      .isError,
+  ).toBe(false);
+  expect((await lead('hive_manage', { action: 'sponsor' })).isError).toBe(true);
+  expect((await lead('hive_manage', { action: 'expose' })).isError).toBe(true);
+  expect((await worker('hive_manage', { action: 'pause' })).isError).toBe(true);
+}, 60000);
 
 it('isolates HTTP agents, routes by project and role, and limits managed sessions to work mode', async () => {
   const lead = client(randomUUID());

@@ -49,6 +49,7 @@ import {
   type RosterEntry,
   type SendMsg,
   type SendState,
+  type HiveAuthority,
   type TrustLevel,
   type TrustPolicy,
 } from './types.js';
@@ -88,6 +89,9 @@ import { JsonlQueueStore, readJsonFile, writeJsonFile } from './HiveStore.js';
 // -------------------------------------------------------------------
 
 interface Enrollment {
+  authority?: HiveAuthority;
+  projectScope?: string;
+  sponsoredBy?: string;
   fingerprint: string;
   nickname: string;
   card?: AgentCard;
@@ -99,6 +103,8 @@ interface Enrollment {
 }
 
 interface InviteRecord {
+  issuer?: string;
+  projectScope?: string;
   trust: TrustLevel;
   expiresAt: number;
   used?: boolean;
@@ -124,6 +130,10 @@ interface QueuedEnvelope {
 }
 
 export interface HiveHubOptions {
+  control?: (
+    action: 'expose' | 'unexpose' | 'policy',
+    policy?: TrustPolicy,
+  ) => Promise<void>;
   passphrase: string;
   port?: number;
   /** New-enrollment posture. Default 'open' — see TrustPolicy in types.ts. */
@@ -145,6 +155,7 @@ export interface HiveHubHandle {
   revokeInvite(id: string): void;
   setPaused(paused: boolean): void;
   setLocalPolicy(policy: TrustPolicy): void;
+  delegate(nodeId: string, authority?: HiveAuthority): void;
   managePeer(op: 'trust' | 'untrust' | 'remove', nodeId: string): void;
   inspect(): {
     paused: boolean;
@@ -383,6 +394,9 @@ export async function startHiveHub(
     return {
       card: live ? card : { ...card, status: 'offline' },
       temporary: enr.temporary,
+      authority: enr.authority,
+      sponsoredBy: enr.sponsoredBy,
+      remote: live ? remoteSockets.has(live.ws) : undefined,
       trust: enr.trust,
       online: !!live,
       queued: queueFor(nodeId).size,
@@ -807,6 +821,8 @@ export async function startHiveHub(
   function handleCard(conn: PeerConn, msg: CardMsg): void {
     const patch = msg.patch ?? {};
     const merged = sanitizeCard({ ...conn.card, ...patch }, conn.nodeId);
+    const scope = state!.enrollments[conn.nodeId].projectScope;
+    if (scope) merged.project = scope;
     // Nickname changes go through enrollment (collision handling), not here.
     merged.nickname =
       state!.enrollments[conn.nodeId]?.nickname ?? merged.nickname;
@@ -890,9 +906,13 @@ export async function startHiveHub(
     });
   }
 
-  function mintInvite(trust: TrustLevel, localOnly = false) {
+  function mintInvite(trust: TrustLevel, localOnly = false, issuer?: string) {
+    const owner = issuer ? state!.enrollments[issuer] : undefined;
     const token = makeInviteTokenId();
     state!.invites[token] = {
+      issuer,
+      projectScope:
+        owner?.authority === 'coordinator' ? owner.projectScope : undefined,
       trust,
       localOnly,
       expiresAt: Date.now() + INVITE_TTL_MS,
@@ -906,6 +926,7 @@ export async function startHiveHub(
       throw new Error('Unknown peer. Refresh the roster.');
     const e = state!.enrollments[nodeId];
     const live = conns.get(nodeId);
+    if (op !== 'trust' && e.authority) revokeAuthority(nodeId);
     if (op === 'remove') {
       e.blocked = true;
       saveState();
@@ -929,42 +950,157 @@ export async function startHiveHub(
     }
   }
 
-  function handleAdmin(conn: PeerConn, msg: AdminMsg): void {
-    const reply = (res: Omit<AdminResultMsg, 't' | 'ref'>) =>
-      send(conn.ws, { t: 'admin-result', ref: msg.ref, ...res });
-    if (
-      conn.trust !== 'full' ||
-      remoteSockets.has(conn.ws) ||
-      state!.enrollments[conn.nodeId].temporary
-    ) {
-      reply({
-        ok: false,
-        error: 'Administration requires a trusted, durable local peer.',
-      });
-      return;
+  // Authority comes only from a host grant against an enrolled key. A
+  // self-reported project, nickname or job title can never confer rights.
+  function revokeAuthority(id: string) {
+    const e = state!.enrollments[id];
+    delete e.authority;
+    delete e.projectScope;
+    for (const [token, invite] of Object.entries(state!.invites)) {
+      if (invite.issuer === id) delete state!.invites[token];
     }
-    if (msg.op === 'invite') {
-      const trust = msg.trust === 'full' ? 'full' : 'consult';
+    for (const [childId, child] of Object.entries(state!.enrollments)) {
+      if (child.sponsoredBy !== id || child.blocked) continue;
+      if (rosterEntryFor(childId)) managePeer('remove', childId);
+      else child.blocked = true;
+    }
+  }
+
+  function delegate(id: string, authority?: HiveAuthority) {
+    const e = state!.enrollments[id];
+    const entry = Object.hasOwn(state!.enrollments, id) && rosterEntryFor(id);
+    if (!entry) throw new Error('Unknown peer.');
+    if (authority) {
+      if (!entry.online || e.temporary || e.trust !== 'full' || e.sponsoredBy)
+        throw new Error(
+          'Choose a connected, trusted, independent durable peer.',
+        );
+      if (e.authority) throw new Error('Revoke the existing role first.');
+      if (authority === 'administrator' && entry.remote)
+        throw new Error('Administrator requires a local connection.');
+      if (authority === 'coordinator') {
+        if (!entry.card.project)
+          throw new Error('Set a project before delegating.');
+        e.projectScope = entry.card.project;
+      }
+      e.authority = authority;
+    } else if (e.authority) revokeAuthority(id);
+    saveState();
+    broadcastEvent({
+      t: 'event',
+      kind: 'card_updated',
+      entry: rosterEntryFor(id),
+    });
+  }
+
+  function setPaused(paused: boolean) {
+    state!.paused = paused;
+    saveState();
+    if (!paused) for (const id of conns.keys()) tryDeliver(id);
+  }
+
+  async function handleAdmin(conn: PeerConn, msg: AdminMsg): Promise<void> {
+    const reply = (res: Omit<AdminResultMsg, 't' | 'ref'>) => {
+      send(conn.ws, { t: 'admin-result', ref: msg.ref, ...res });
+    };
+    try {
+      const actor = state!.enrollments[conn.nodeId];
+      const admin =
+        actor.authority === 'administrator' && !remoteSockets.has(conn.ws);
+      const coordinator =
+        actor.authority === 'coordinator' && !!actor.projectScope;
+      if (actor.trust !== 'full' || actor.temporary || (!admin && !coordinator))
+        throw new Error(
+          'Ask the host to delegate a Hive role to this trusted durable identity.',
+        );
+      if (msg.op === 'diagnose') {
+        const peers = fullRoster().filter(
+          (e) => admin || e.sponsoredBy === conn.nodeId,
+        );
+        return reply({
+          ok: true,
+          data: {
+            authority: actor.authority,
+            project: actor.projectScope,
+            paused: !!state!.paused,
+            policy: trustPolicy,
+            deadLetters: admin ? dlq.size : undefined,
+            peers: peers.map(({ card, online, queued, trust }) => ({
+              nickname: card.nickname,
+              online,
+              queued,
+              trust,
+            })),
+          },
+        });
+      }
+      if (msg.op === 'invite' || msg.op === 'sponsor') {
+        if (msg.op === 'sponsor' && !coordinator)
+          throw new Error('A paired coordinator is required.');
+        const trust =
+          msg.op === 'sponsor' || msg.trust === 'full' ? 'full' : 'consult';
+        // Public tool codes only work locally. A paired gateway can obtain
+        // a single-use code internally without exporting host credentials.
+        const localOnly =
+          msg.op === 'sponsor'
+            ? !remoteSockets.has(conn.ws)
+            : !admin || msg.localOnly === true;
+        return reply({
+          ok: true,
+          data: {
+            token: mintInvite(trust, localOnly, conn.nodeId),
+            trust,
+            localOnly,
+          },
+        });
+      }
+      if (msg.op === 'trust' || msg.op === 'untrust' || msg.op === 'remove') {
+        const id =
+          typeof msg.nickname === 'string' && nodeIdByNickname(msg.nickname);
+        if (!id || !rosterEntryFor(id)) throw new Error('Unknown peer.');
+        const target = state!.enrollments[id];
+        if (
+          target.authority ||
+          (!admin &&
+            (target.sponsoredBy !== conn.nodeId ||
+              target.projectScope !== actor.projectScope))
+        )
+          throw new Error(
+            'Outside delegated membership. Coordinators manage only their sponsored peers.',
+          );
+        managePeer(msg.op, id);
+        return reply({ ok: true, data: { nodeId: id, trust: target.trust } });
+      }
+      if (!admin) throw new Error('Requires a local administrator.');
+      if (msg.op === 'pause' || msg.op === 'resume')
+        setPaused(msg.op === 'pause');
+      else if (
+        options.control &&
+        (msg.op === 'expose' || msg.op === 'unexpose' || msg.op === 'policy')
+      ) {
+        await options.control(msg.op, msg.policy);
+      } else throw new Error('Unavailable admin operation.');
       reply({
         ok: true,
-        data: { token: mintInvite(trust, msg.localOnly === true), trust },
+        data: {
+          action: msg.op,
+          paused: !!state!.paused,
+          policy: trustPolicy,
+          ...(msg.op === 'expose'
+            ? {
+                status:
+                  'Opening or already public. Verify in the host console.',
+              }
+            : {}),
+        },
       });
-      return;
+    } catch (error) {
+      reply({
+        ok: false,
+        error:
+          error instanceof Error ? error.message : 'Hive management failed.',
+      });
     }
-    if (msg.op !== 'trust' && msg.op !== 'untrust' && msg.op !== 'remove') {
-      reply({ ok: false, error: 'Unknown admin operation' });
-      return;
-    }
-    const nodeId = msg.nickname ? nodeIdByNickname(msg.nickname) : undefined;
-    if (!nodeId || !rosterEntryFor(nodeId)) {
-      reply({ ok: false, error: 'Unknown peer' });
-      return;
-    }
-    managePeer(msg.op, nodeId);
-    reply({
-      ok: true,
-      data: { nodeId, trust: state!.enrollments[nodeId].trust },
-    });
   }
 
   function handleConnection(ws: WebSocket, req: IncomingMessage): void {
@@ -1131,6 +1267,9 @@ export async function startHiveHub(
           state!.enrollments[nodeId] = {
             fingerprint,
             nickname,
+            sponsoredBy:
+              valid && invite.projectScope ? invite.issuer : undefined,
+            projectScope: valid ? invite.projectScope : undefined,
             trust,
             temporary: msg.temporary === true,
             enrolledAt: Date.now(),
@@ -1138,6 +1277,7 @@ export async function startHiveHub(
         }
         const card = sanitizeCard(msg.card, nodeId);
         card.nickname = nickname;
+        card.project = state!.enrollments[nodeId].projectScope ?? card.project;
         state!.enrollments[nodeId].card = card;
         if (state!.enrollments[nodeId].temporary)
           delete state!.enrollments[nodeId].retireAt;
@@ -1238,7 +1378,7 @@ export async function startHiveHub(
                 handleCard(conn, m);
                 return;
               case 'admin':
-                handleAdmin(conn, m);
+                void handleAdmin(conn, m);
                 return;
               case 'obj':
                 handleObj(conn, m);
@@ -1355,11 +1495,8 @@ export async function startHiveHub(
     setLocalPolicy(policy) {
       trustPolicy = policy;
     },
-    setPaused(paused) {
-      state.paused = paused;
-      saveState();
-      if (!paused) for (const id of conns.keys()) tryDeliver(id);
-    },
+    setPaused,
+    delegate,
     inspect() {
       return {
         paused: !!state.paused,

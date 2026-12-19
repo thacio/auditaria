@@ -25,6 +25,7 @@
 // searches are never gated.
 
 import * as os from 'node:os';
+import { manageHive } from './hiveManage.js';
 import * as path from 'node:path';
 import type {
   Config,
@@ -535,7 +536,7 @@ export class HiveService implements HiveTransport {
    * trusted peer. Resolves with the op's `data` payload, throws on failure.
    */
   async admin(
-    op: 'trust' | 'untrust' | 'remove' | 'invite',
+    op: 'trust' | 'untrust' | 'remove' | 'invite' | 'sponsor',
     fields: { nickname?: string; trust?: TrustLevel; localOnly?: boolean } = {},
   ): Promise<Record<string, unknown>> {
     const res = await this.client.admin(op, fields);
@@ -1767,6 +1768,10 @@ export class HiveService implements HiveTransport {
     return text;
   }
 
+  async manage(params: Record<string, unknown>): Promise<string> {
+    return manageHive(this.client, params);
+  }
+
   async status(params: HiveStatusParams): Promise<string> {
     if (params.update_description?.trim()) {
       const desc = sanitizeExternalText(params.update_description.trim(), 400);
@@ -1810,6 +1815,8 @@ export class HiveService implements HiveTransport {
           entry.online ? c.status : 'offline',
           entry.temporary ? 'temporary' : '',
           `trust=${entry.trust}`,
+          `authority=${entry.authority ?? 'member'}`,
+          `id=${c.nodeId.slice(-10)}`,
           c.machine ? `machine=${c.machine}` : undefined,
           c.provider ? `provider=${c.provider}` : undefined,
           c.cwdName ? `cwd=${c.cwdName}` : undefined,

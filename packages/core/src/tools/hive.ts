@@ -21,9 +21,14 @@ import { BaseDeclarativeTool, BaseToolInvocation, Kind } from './tools.js';
 import type { ToolInvocation, ToolResult } from './tools.js';
 import type { MessageBus } from '../confirmation-bus/message-bus.js';
 import { ToolErrorType } from './tool-error.js';
-import { HIVE_OBJECT_DESCRIPTION } from './hive-instructions.js';
+import {
+  HIVE_OBJECT_DESCRIPTION,
+  HIVE_MANAGE_DESCRIPTION,
+  HIVE_MANAGE_SCHEMA,
+} from './hive-instructions.js';
 import {
   HIVE_CONNECT_TOOL_NAME,
+  HIVE_MANAGE_TOOL_NAME,
   HIVE_SEND_TOOL_NAME,
   HIVE_STATUS_TOOL_NAME,
   HIVE_CHECK_TOOL_NAME,
@@ -101,7 +106,9 @@ export interface HiveObjectParams {
  * Implemented by the CLI-side HiveService. All methods return
  * human/model-readable text (the service owns formatting).
  */
+export type HiveManageParams = Record<string, unknown>;
 export interface HiveTransport {
+  manage?(params: HiveManageParams): Promise<string>;
   connect(params: HiveConnectParams): Promise<string>;
   send(params: HiveSendParams): Promise<string>;
   status(params: HiveStatusParams): Promise<string>;
@@ -385,6 +392,58 @@ export class HiveSendTool extends BaseDeclarativeTool<
     displayName?: string,
   ): ToolInvocation<HiveSendParams, ToolResult> {
     return new HiveSendInvocation(
+      params,
+      messageBus ?? this.messageBus,
+      toolName ?? this.name,
+      displayName ?? this.displayName,
+    );
+  }
+}
+
+// -------------------------------------------------------------------
+// hive_manage
+// -------------------------------------------------------------------
+
+class HiveManageInvocation extends BaseToolInvocation<
+  HiveManageParams,
+  ToolResult
+> {
+  getDescription(): string {
+    return 'Manage delegated Hive operations';
+  }
+
+  async execute(): Promise<ToolResult> {
+    return runTransport(async (t) => {
+      if (!t.manage) throw new Error('Hive management unavailable.');
+      return t.manage(this.params);
+    }, 'Hive management');
+  }
+}
+
+export class HiveManageTool extends BaseDeclarativeTool<
+  HiveManageParams,
+  ToolResult
+> {
+  static readonly Name = HIVE_MANAGE_TOOL_NAME;
+  static readonly Bridgeable = true;
+  constructor(messageBus: MessageBus) {
+    super(
+      HiveManageTool.Name,
+      'HiveManage',
+      HIVE_MANAGE_DESCRIPTION,
+      Kind.Communicate,
+      HIVE_MANAGE_SCHEMA,
+      messageBus,
+    );
+  }
+
+  protected createInvocation(
+    params: HiveManageParams,
+    messageBus?: MessageBus,
+    toolName?: string,
+    displayName?: string,
+  ): ToolInvocation<HiveManageParams, ToolResult> {
+    return new HiveManageInvocation(
       params,
       messageBus ?? this.messageBus,
       toolName ?? this.name,

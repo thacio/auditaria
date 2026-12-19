@@ -12,6 +12,7 @@ import { shortHash } from './HiveCrypto.js';
 import {
   acquireShimInstance,
   acquireWorkerInstance,
+  type ShimConnection,
   formatDiscovery,
 } from './hiveShim.js';
 import { releasePidLock } from './hivePaths.js';
@@ -40,7 +41,19 @@ const tools = hivePeerTools.map((tool) => ({
   },
 }));
 
+type Caller = Parameters<HiveMcpBridge['execute']>[0]['caller'];
+type Worker = NonNullable<Parameters<HiveMcpBridge['execute']>[1]>;
+function sessionKey(caller?: Caller, managed?: Worker) {
+  return (
+    managed?.id ??
+    (caller ? caller.provider + ':' + caller.nativeSessionId : undefined)
+  );
+}
+
 interface Session {
+  ready?: Promise<void>;
+  announced?: boolean;
+  initialized?: boolean;
   peer: ReturnType<typeof createHivePeer>;
   lastUsed: number;
   active: number;
@@ -49,8 +62,97 @@ interface Session {
 
 export function createHivePeers(
   startLocal?: () => Promise<void>,
+  automatic?: () => Promise<ShimConnection | undefined>,
 ): HiveMcpBridge {
   const sessions = new Map<string, Session>();
+  const left = new WeakSet<Worker>();
+  function getSession(
+    id: string,
+    caller: Caller,
+    managed: Worker | undefined,
+    temporary: boolean,
+  ): Session {
+    const existing = sessions.get(id);
+    if (existing) return existing;
+    if (sessions.size >= 128)
+      throw new Error(
+        'Hive session limit reached. Close unused peers with hive_leave.',
+      );
+    const inst = temporary
+      ? acquireWorkerInstance()
+      : acquireShimInstance('bridge_' + shortHash(id, 24), 1);
+    if (!inst)
+      throw new Error(
+        'This Hive identity is active on another Auditaria bridge.',
+      );
+    try {
+      const peer = createHivePeer(inst, {
+        bridge: true,
+        automatic:
+          automatic && (managed || caller)
+            ? () => connection(managed)
+            : undefined,
+        nickname: managed?.nickname,
+        wake:
+          automatic && process.env['AUDITARIA_HIVE_WAKE'] !== '0'
+            ? managed?.wake
+            : undefined,
+        temporary,
+        cwd: managed?.cwd,
+        provider: managed?.provider ?? caller?.provider ?? 'http-mcp',
+      });
+      const session: Session = {
+        peer,
+        active: 0,
+        lastUsed: Date.now(),
+        idleMs: managed ? Infinity : (temporary ? 5 : 30) * 60_000,
+      };
+      sessions.set(id, session);
+      return session;
+    } catch (e) {
+      releasePidLock(inst.lockPath);
+      inst.cleanup?.();
+      throw e;
+    }
+  }
+
+  async function connection(managed?: Worker) {
+    const conn = await automatic?.();
+    const parentId = sessionKey(managed?.parent);
+    const parent = parentId && sessions.get(parentId);
+    if (!conn || conn.inviteToken || !parent) return conn;
+    await parent.ready;
+    return parent.peer.sponsor(conn);
+  }
+  function enroll(s: Session, managed?: Worker) {
+    if (
+      !automatic ||
+      s.initialized ||
+      s.ready ||
+      (managed && left.has(managed))
+    )
+      return;
+    s.ready = s.peer
+      .autoJoin()
+      .then(() => {
+        s.initialized = !!s.peer.state();
+      })
+      .finally(() => {
+        s.ready = undefined;
+      });
+  }
+  function attach(caller?: Caller, managed?: Worker) {
+    const id = sessionKey(caller, managed);
+    if (!automatic || !id || (managed && left.has(managed))) return;
+    try {
+      const s = getSession(id, caller, managed, !!managed);
+      s.lastUsed = Date.now();
+      enroll(s, managed);
+      void s.ready?.catch(() => undefined);
+    } catch {
+      // A failed optional enrollment must never prevent ordinary tool calls.
+    }
+  }
   function release(id: string) {
     const session = sessions.get(id);
     sessions.delete(id);
@@ -83,6 +185,21 @@ export function createHivePeers(
         ]
       : tools,
     release,
+    attach,
+    notice(caller, managed) {
+      if (!automatic) return;
+      const id = sessionKey(caller, managed);
+      const session = id ? sessions.get(id) : undefined;
+      if (!session || session.peer.state() !== 'online') return;
+      const pending = session.peer.unread();
+      if (pending)
+        return 'Hive has ' + pending + ' unread message(s). Use hive_check.';
+      if (!session.announced) {
+        session.announced = true;
+        return 'Hive connected. Use hive_status to find collaborators and hive_object to check shared work. Set your project and role with hive_join_local.';
+      }
+      return;
+    },
     dispose() {
       clearInterval(timer);
       for (const id of sessions.keys()) release(id);
@@ -101,9 +218,7 @@ export function createHivePeers(
       }
       if (tool === 'hive_discover')
         return { content: formatDiscovery(), isError: false };
-      let id =
-        managed?.id ??
-        (caller ? caller.provider + ':' + caller.nativeSessionId : undefined);
+      let id = sessionKey(caller, managed);
       let hint = '';
       if (!id) {
         const key = params['peer_key'] ?? randomUUID();
@@ -127,45 +242,21 @@ export function createHivePeers(
         id = 'anonymous:' + key;
         hint = 'Private peer_key=' + key + '. Pass it on every Hive call.\n';
       }
-      let session = sessions.get(id);
       try {
-        if (!session) {
-          if (sessions.size >= 128)
-            return error(
-              'Hive session limit reached. Close unused peers with hive_leave.',
-            );
-          const temporary = !!managed || params['temporary'] === true;
-          const inst = temporary
-            ? acquireWorkerInstance()
-            : acquireShimInstance('bridge_' + shortHash(id, 24), 1);
-          if (!inst)
-            return error(
-              'This Hive identity is active on another Auditaria bridge.',
-            );
-          try {
-            const peer = createHivePeer(inst, {
-              bridge: true,
-              temporary,
-              cwd: managed?.cwd,
-              provider: managed?.provider ?? caller?.provider ?? 'http-mcp',
-            });
-            session = {
-              peer,
-              active: 0,
-              lastUsed: Date.now(),
-              idleMs: managed ? Infinity : (temporary ? 5 : 30) * 60_000,
-            };
-            sessions.set(id, session);
-          } catch (e) {
-            releasePidLock(inst.lockPath);
-            inst.cleanup?.();
-            throw e;
-          }
-        }
+        const explicit = tool === 'hive_join_local' || tool === 'hive_connect';
+        const temporary = !!managed || params['temporary'] === true;
+        const session = getSession(id, caller, managed, temporary);
+        if (!explicit && tool !== 'hive_leave' && (managed || caller))
+          enroll(session, managed);
         session.active++;
         try {
+          await session.ready;
           const result = await session.peer.call(tool, params, signal);
-          if (tool === 'hive_leave' && !result.isError) release(id);
+          if (explicit && managed && !result.isError) left.delete(managed);
+          if (tool === 'hive_leave' && !result.isError) {
+            if (managed) left.add(managed);
+            release(id);
+          }
           return { ...result, content: hint + result.content };
         } finally {
           session.active--;

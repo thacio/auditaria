@@ -120,6 +120,9 @@ function renderPeers() {
           p.machine,
           p.temporary ? 'temporary' : 'durable',
           p.trust,
+          p.authority || (p.sponsoredBy ? 'sponsored' : 'member'),
+          p.remote ? 'remote' : '',
+          p.id.slice(-10),
           p.queued + ' queued',
         ],
         button(
@@ -127,6 +130,18 @@ function renderPeers() {
           full ? 'Set consult' : 'Trust',
           p.id,
         ),
+        ...(p.authority
+          ? [button('revoke-role', 'Revoke role', p.id)]
+          : full && p.online && !p.temporary && !p.sponsoredBy
+            ? [
+                ...(p.project
+                  ? [button('grant-coordinator', 'Coordinator', p.id)]
+                  : []),
+                ...(!p.remote
+                  ? [button('grant-admin', 'Administrator', p.id)]
+                  : []),
+              ]
+            : []),
         button('remove', 'Block', p.id),
       );
     }),
@@ -321,14 +336,33 @@ dialog.addEventListener('click', async (event) => {
     }
     return;
   }
-  const peer = state?.peers.find((p) => p.id === id)?.nickname;
+  const target = state?.peers.find((p) => p.id === id);
+  const peer = target && target.nickname + ' (' + target.id.slice(-10) + ')';
   const prompt = {
     stop: 'Disconnect all peers and disable automatic startup for this host? Queued mail stays on disk.',
     expose:
       'Open a temporary public route to this relay? Enrolled peers can reconnect. New remote peers need an invitation.',
+    'grant-admin':
+      'Allow ' +
+      peer +
+      ' to control enrollment, trust, delivery and Internet exposure from this machine? Verify the peer identity first.',
+    'grant-coordinator':
+      'Allow ' +
+      peer +
+      ' to enroll trusted agents in project ' +
+      target?.project +
+      ' and manage their access?',
+    untrust: target?.authority
+      ? 'Demote ' + peer + ' and block its sponsored peers?'
+      : '',
+    'revoke-role':
+      'Revoke management access for ' +
+      peer +
+      ' and block its sponsored peers?',
     remove:
       'Disconnect and block the identity of ' +
       peer +
+      (target?.authority ? ' and its sponsored peers' : '') +
       '? This does not rotate the passphrase.',
     trust:
       'Allow ' + peer + ' to change shared objects and request automatic work?',

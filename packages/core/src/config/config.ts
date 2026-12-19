@@ -125,6 +125,7 @@ import { ConvertToMarkdownTool } from '../tools/convert-to-markdown.js'; // AUDI
 import { ExternalAgentSessionTool } from '../tools/agent-session.js'; // AUDITARIA_AGENT_SESSION - Auditaria Custom Feature
 // AUDITARIA_HIVE_FEATURE: Hive tools (transport registered by cli's HiveService)
 import {
+  HiveManageTool,
   HiveConnectTool,
   HiveSendTool,
   HiveStatusTool,
@@ -4751,6 +4752,9 @@ export class Config implements McpContext, AgentLoopContext {
     );
 
     // AUDITARIA_HIVE_FEATURE_START - Auditaria Custom Feature
+    maybeRegister(HiveManageTool, () =>
+      registry.registerTool(new HiveManageTool(this.messageBus)),
+    );
     maybeRegister(HiveConnectTool, () =>
       registry.registerTool(new HiveConnectTool(this.messageBus)),
     );
