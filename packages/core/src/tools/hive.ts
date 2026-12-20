@@ -306,7 +306,7 @@ export class HiveSendTool extends BaseDeclarativeTool<
       'Send a message to another agent in the hive (or broadcast to everyone with to="*" — the hive chat). ' +
         'Peers are other Auditaria/agent instances owned by the same user, on this or other machines. ' +
         // AUDITARIA_HIVE_FEATURE: a manual-mode peer pulls instead of auto-push.
-        "DELIVERY: what you send reaches the peer automatically at the start of its next turn when that peer is in auto delivery mode; a peer in manual mode instead pulls it with hive_check (a peer's mode shows as its deliveryMode in hive_status). " +
+        'Check hive_status for the recipient’s delivery mode. Auditaria defaults to manual delivery, so a message can stay in the inbox until the recipient calls hive_check. In auto mode, mail can start a turn when idle. ' +
         'ONLY THIS TOOL TRANSMITS: the prose you write in your normal reply stays LOCAL; a peer sees nothing unless you call hive_send. To answer a peer you MUST call hive_send — do not just write the answer in your response. ' +
         'Address peers by nickname, @project/role (one live match), or #project (live teammates). ' +
         'Replies to a broadcast should be sent DIRECT to the asking peer, not re-broadcast. ' +
@@ -564,7 +564,7 @@ export class HiveCheckTool extends BaseDeclarativeTool<
       // AUDITARIA_HIVE_FEATURE: mode-aware — the live delivery mode is stated at
       // the top of every hive_check / hive_status result.
       'Check the hive inbox NOW, mid-turn, without ending your turn. ' +
-        'Whether you NEED this depends on the current delivery mode (shown at the top of every hive_check / hive_status result): in AUTO mode peer messages arrive on their own at the start of your next turn, so you mostly use hive_check to poll during a long turn ("did that peer reply yet?") or if you suspect a missed delivery; in MANUAL mode (auto-push OFF) messages are NOT delivered on their own — hive_check is the primary way to receive them. ' +
+        'In MANUAL mode (the Auditaria default), use hive_check to receive messages. In AUTO mode, mail can start a turn when idle and you can still check for replies during a turn. Both hive_status and hive_check show the current mode. ' +
         // AUDITARIA_HIVE_FEATURE: steer agents to event-driven wake-up over slow polls.
         'If you find yourself setting up a slow periodic poll (e.g. a 10-minute monitor) just to notice mail, prefer an event-driven setup instead: the hive-mcp shim gives you your own identity plus a background "--watch" command that EXITS the moment mail lands (wakes you via your harness\'s background-task notification) and a blocking hive_wait — ask the user to run "/hive invite --mcp" for the one-line setup. ' +
         'Returns pending messages (drained — they will not be delivered again) plus a roster summary. Messages returned here are marked processed; reply with hive_send if a reply is warranted.',

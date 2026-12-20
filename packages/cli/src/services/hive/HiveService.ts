@@ -96,7 +96,11 @@ import {
   routeInfo,
 } from './hiveDirectory.js';
 import { HiveWireClient, type HiveClientState } from './HiveWireClient.js';
-import { isToolGatedForConsult, buildHiveFetchNotice } from './hivePolicy.js';
+import {
+  isToolGatedForConsult,
+  buildHiveFetchNotice,
+  resolveDeliveryMode,
+} from './hivePolicy.js';
 import {
   formatObjectOpResult,
   type HiveObjectOpParams,
@@ -479,7 +483,7 @@ export class HiveService implements HiveTransport {
       status: this.currentStatus,
       exposesSubAgents: false,
       lastSeen: Date.now(),
-      deliveryMode: cfg.delivery ?? 'auto', // AUDITARIA_HIVE_FEATURE
+      deliveryMode: this.getDeliveryMode(),
       lastConsumedTs: this.lastConsumedTs, // AUDITARIA_HIVE_FEATURE
     };
   }
@@ -793,24 +797,14 @@ export class HiveService implements HiveTransport {
     this.sweepInbox();
     if (this.inbox.size === 0 || !this.client.isOnline()) return;
 
-    // AUDITARIA_HIVE_FEATURE: manual delivery holds inbound messages in the
-    // durable inbox (custody chain untouched) for the model/user to pull via
-    // hive_check. Placed AFTER sweepInbox (TTL/DLQ still apply) and BEFORE
-    // canDeliverNow / notifyLongHolds (no spurious "agent busy" sender notices
-    // while manual). Default 'auto' never takes this branch → existing
-    // auto-push is unchanged. A pending /hive deliver approval (approvedOnce)
-    // overrides the hold: an explicit "deliver now" flushes even in manual, and
-    // its one-shot budget is consumed here rather than leaking into a later
-    // switch to auto (approve-mode + manual combo).
-    if (this.getDeliveryMode() === 'manual' && this.approvedOnce === 0) return;
+    // Manual mail still expires but never causes a turn or a busy notice.
+    const head = this.inbox.peek();
+    if (!head || this.heldForPull(head.value)) return;
 
     if (!this.canDeliverNow()) {
       this.notifyLongHolds();
       return;
     }
-
-    const head = this.inbox.peek();
-    if (!head) return;
 
     // AUDITARIA_HIVE_FEATURE: retry backoff — after a failed attempt, hold the
     // head until the backoff elapses so transient contention can't burn the
@@ -838,7 +832,8 @@ export class HiveService implements HiveTransport {
       // Re-check the boundary after acquiring the lock (it may have closed).
       if (!this.canDeliverNowUnlocked()) return;
       const current = this.inbox.peek();
-      if (!current) return;
+      // The user may have disabled auto or pulled the approved mail while we waited.
+      if (!current || this.heldForPull(current.value)) return;
       const id = current.value.env.id;
 
       // Re-validate the security-relevant hold against the entry ACTUALLY
@@ -851,9 +846,7 @@ export class HiveService implements HiveTransport {
         return;
       }
 
-      // Consume the one-shot approval budget only now that we're committed to
-      // processing THIS entry (so /hive deliver is never spent on a bail-out).
-      if (this.approvedOnce > 0) this.approvedOnce--;
+      this.approvedOnce.delete(id);
       this.holdNoticed.delete(id);
       this.uiHoldNoticed.delete(id);
       this.publishStatus('in-turn');
@@ -994,11 +987,11 @@ export class HiveService implements HiveTransport {
   /**
    * Why a queued entry can't be handed to the model right now, or null if it
    * can. Pure (no side effects) so it can be evaluated both before and after
-   * the lock against the actual entry. A pending /hive deliver approval
-   * (approvedOnce) overrides both holds.
+   * the lock against the actual entry. /hive deliver overrides both holds
+   * only for messages included in that approval.
    */
   private holdReason(entry: InboxEntry): 'approve' | 'external-consult' | null {
-    if (this.approvedOnce > 0) return null;
+    if (this.approvedOnce.has(entry.env.id)) return null;
     if ((this.savedConfig.mode ?? 'main') === 'approve') return 'approve';
     // When an external provider CLI runs the session, tool execution happens
     // inside that CLI — the per-call gate cannot intercept it there — so a
@@ -1053,26 +1046,36 @@ export class HiveService implements HiveTransport {
     return this.isBoundaryIdle();
   }
 
-  /** One-shot approval budget consumed by /hive deliver in approve mode. */
-  private approvedOnce = 0;
+  // Count-based approval could spill onto new mail if hive_check consumed an
+  // approved item or it expired before the next idle boundary.
+  private readonly approvedOnce = new Set<string>();
 
-  /** Called by /hive deliver: allow the next N pending messages through. */
-  approveDelivery(count = 1): void {
-    this.approvedOnce = count;
-    this.scheduleDrain(0);
+  private heldForPull(entry: InboxEntry): boolean {
+    return (
+      this.getDeliveryMode() === 'manual' &&
+      !this.approvedOnce.has(entry.env.id)
+    );
+  }
+
+  /** Approve only the messages currently waiting for /hive deliver. */
+  approveDelivery(): number {
+    this.sweepInbox();
+    this.approvedOnce.clear();
+    for (const { value } of this.inbox.entries()) {
+      const id = value.env.id;
+      if (!this.inProgress.has(id) && !this.processedSeen.has(id)) {
+        this.approvedOnce.add(id);
+      }
+    }
+    if (this.approvedOnce.size) this.scheduleDrain(0);
+    return this.approvedOnce.size;
   }
 
   // AUDITARIA_HIVE_FEATURE_START
-  /** Current per-node delivery posture (default 'auto'). */
   getDeliveryMode(): 'auto' | 'manual' {
-    return this.savedConfig.delivery ?? 'auto';
+    return resolveDeliveryMode(this.savedConfig.delivery);
   }
 
-  /**
-   * Set delivery posture live: persist, publish to the roster, and — when
-   * resuming auto — kick the drain loop so any backlog flushes (one turn per
-   * boundary; rate-limiting the flood is deferred).
-   */
   setApprovalMode(mode: 'main' | 'approve'): void {
     this.savedConfig.mode = mode;
     this.persistConfig();
@@ -1080,6 +1083,7 @@ export class HiveService implements HiveTransport {
   }
 
   setDeliveryMode(mode: 'auto' | 'manual'): void {
+    if (mode === 'manual') this.approvedOnce.clear();
     this.savedConfig.delivery = mode;
     this.persistConfig();
     this.client.updateCard({ deliveryMode: mode });
@@ -1106,6 +1110,7 @@ export class HiveService implements HiveTransport {
       if (now - value.receivedAt > ttlMs) {
         this.localDlq.enqueue(value);
         this.inbox.ack(seq);
+        this.approvedOnce.delete(value.env.id);
         this.holdNoticed.delete(value.env.id);
         void this.sendSystemNotice(
           value.env.from,
@@ -1685,6 +1690,7 @@ export class HiveService implements HiveTransport {
           this.processedSeen.add(cand.id);
           this.client.ack(cand.id, 'processed');
           this.inbox.ack(seq);
+          this.approvedOnce.delete(cand.id);
           this.lastConsumedTs = Date.now();
           this.client.updateCard({ lastConsumedTs: this.lastConsumedTs });
           preReply = cand;
@@ -1921,6 +1927,7 @@ export class HiveService implements HiveTransport {
       // BEFORE the non-fsynced inbox ack so a crash in the gap is absorbed.
       this.processedSeen.add(value.env.id);
       this.inbox.ack(seq);
+      this.approvedOnce.delete(value.env.id);
       this.holdNoticed.delete(value.env.id);
       this.client.ack(value.env.id, 'processed');
       drained.push(value);

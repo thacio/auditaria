@@ -11,6 +11,11 @@
 //  - invite parsing
 //  - the hard tool-gate decision (§6.1/§7.3)
 
+/** Only an explicit opt-in allows incoming mail to start native model turns. */
+export function resolveDeliveryMode(value: unknown): 'auto' | 'manual' {
+  return value === 'auto' ? 'auto' : 'manual';
+}
+
 /** Accept encrypted remote addresses, or plaintext on this machine only. */
 export function hiveAddress(input: string): string | undefined {
   try {

@@ -53,6 +53,7 @@ import {
   type TrustLevel,
   type TrustPolicy,
 } from './types.js';
+import { resolveDeliveryMode } from './hivePolicy.js';
 import {
   applyObjectOp,
   type HiveObjectOpParams,
@@ -387,9 +388,9 @@ export async function startHiveHub(
           status: 'offline',
           exposesSubAgents: false,
           lastSeen: 0,
-          deliveryMode: 'auto', // AUDITARIA_HIVE_FEATURE
           lastConsumedTs: 0, // AUDITARIA_HIVE_FEATURE
           ...enr.card,
+          deliveryMode: resolveDeliveryMode(enr.card?.deliveryMode),
         };
     return {
       card: live ? card : { ...card, status: 'offline' },
@@ -455,7 +456,7 @@ export async function startHiveHub(
       // AUDITARIA_HIVE_FEATURE: whitelist the advisory presence fields
       // (validated) — the hub rebuilds the card field-by-field and drops
       // anything not listed here.
-      deliveryMode: card.deliveryMode === 'manual' ? 'manual' : 'auto',
+      deliveryMode: resolveDeliveryMode(card.deliveryMode),
       lastConsumedTs:
         typeof card.lastConsumedTs === 'number' &&
         Number.isFinite(card.lastConsumedTs)

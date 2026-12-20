@@ -432,8 +432,8 @@ export interface HiveNodeConfig {
    */
   mode?: 'main' | 'approve';
   // AUDITARIA_HIVE_FEATURE: per-node auto-push posture (orthogonal to `mode`).
-  // 'auto' (default) pushes inbound messages at turn boundaries; 'manual' holds
-  // them in the durable inbox for the model/user to pull with hive_check.
+  // 'manual' (default) holds mail for hive_check or /hive deliver.
+  // Only 'auto' lets incoming messages start model turns when idle.
   delivery?: 'auto' | 'manual';
   /** Hub-side posture for new enrollments (see TrustPolicy). */
   trustPolicy?: TrustPolicy;

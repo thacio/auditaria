@@ -41,6 +41,7 @@ import {
   hiveAddress,
   urlTokenOf,
   preferLocalHiveUrl,
+  resolveDeliveryMode,
 } from '../../services/hive/hivePolicy.js';
 import {
   isHiveProcessing,
@@ -882,32 +883,33 @@ async function modeAction(
       'info',
       `Current mode: ${saved.mode ?? 'main'}\n` +
         'Usage: /hive mode <main|approve>\n' +
-        '  main    — hive messages are handed to the model at turn boundaries, hands-free\n' +
-        '  approve — each inbound message waits for /hive deliver',
+        '  main    — allow idle turns when /hive delivery auto is enabled\n' +
+        '  approve — require /hive deliver for model turns',
     );
   }
   const service = getActiveHiveService();
   if (service) service.setApprovalMode(value);
   else saveHiveConfig({ ...loadHiveConfig(), mode: value });
-  return msg('info', `Hive delivery mode set to "${value}".`);
+  return msg('info', `Hive approval mode set to "${value}".`);
 }
 
 // AUDITARIA_HIVE_FEATURE_START
 async function deliveryAction(
-  context: CommandContext,
+  _context: CommandContext,
   args: string,
 ): Promise<void | SlashCommandActionReturn> {
   const value = args.trim().toLowerCase();
   const service = getActiveHiveService();
   if (value !== 'auto' && value !== 'manual') {
     const current =
-      service?.getDeliveryMode() ?? loadHiveConfig().delivery ?? 'auto';
+      service?.getDeliveryMode() ??
+      resolveDeliveryMode(loadHiveConfig().delivery);
     return msg(
       'info',
       `Current delivery: ${current}\n` +
         'Usage: /hive delivery <auto|manual>\n' +
-        '  auto   — peer messages are auto-pushed to the model at turn boundaries (default)\n' +
-        '  manual — messages wait in the inbox; the model/user pulls them with hive_check',
+        '  manual — keep mail in this host’s inbox for hive_check or /hive deliver (default)\n' +
+        '  auto   — let pending and new mail start model turns when idle',
     );
   }
   if (!service) {
@@ -921,33 +923,21 @@ async function deliveryAction(
   }
   service.setDeliveryMode(value);
   const unread = service.getUnreadCount();
-  // Human-facing confirmation (UI only).
-  context.ui.addItem(
-    {
-      type: 'info',
-      text: `[Hive] delivery set to ${value}${value === 'manual' && unread > 0 ? ` (${unread} unread waiting)` : ''}.`,
-    },
-    Date.now(),
-  );
-  // Push the instruction to the HEADLESS session AI as a real turn. The turn
-  // is intentional (the AI must know the mode AND act on it: set up polling in
-  // manual, tear it down in auto) — but its reply is constrained to one
-  // sentence so the switch doesn't trigger an open-ended conversational
-  // response ("what would you like to work on?").
-  const aiInstruction =
+  // Delivery controls must work even on a relay with no model configured.
+  return msg(
+    'info',
     value === 'manual'
-      ? `[Hive delivery mode changed by the user — not a task request.] Automatic hive push is now OFF — peer messages will NOT be delivered to you automatically. To receive them you must actively check: call hive_check to pull pending messages, or (foreign shim) hive_wait to park and monitor. If you are coordinating with peers right now, set up a monitoring pattern (e.g. a periodic hive_check).${unread > 0 ? ` ${unread} message(s) are already waiting — call hive_check now.` : ''} Then acknowledge in ONE short sentence stating the new mode and what (if anything) you set up. Do not ask the user anything.`
-      : `[Hive delivery mode changed by the user — not a task request.] Automatic hive push is ON again — peer messages arrive automatically at the start of your next turn. If you previously set up a hive polling pattern (a cron/loop calling hive_check), tear it down now — it is no longer needed. Then acknowledge in ONE short sentence. Do not ask the user anything.`;
-  return { type: 'submit_prompt', content: aiInstruction };
+      ? `Hive delivery set to manual. Mail stays in the host inbox for hive_check or /hive deliver (${unread} unread).`
+      : 'Hive delivery set to auto. Pending and new mail can start model turns when idle, subject to approval settings.',
+  );
 }
 // AUDITARIA_HIVE_FEATURE_END
 
 async function deliverAction(): Promise<void | SlashCommandActionReturn> {
   const service = getActiveHiveService();
   if (!service) return msg('error', 'The hive is not running.');
-  const pending = service.getUnreadCount();
+  const pending = service.approveDelivery();
   if (pending === 0) return msg('info', 'No hive messages waiting.');
-  service.approveDelivery(pending);
   return msg(
     'info',
     `Delivering ${pending} pending message(s) to the model at the next turn boundary.`,
@@ -1169,10 +1159,10 @@ async function defaultAction(
       '  /hive objects                   List shared hive objects (resources, checklists, roadmaps)\n' +
       '  /hive describe <text>           Set your roster self-description\n' +
       '  /hive failed [message_id]        Review failed host deliveries without retrying\n' +
-      '  /hive mode <main|approve>       Hands-free delivery vs per-message approval\n' +
+      '  /hive mode <main|approve>       Set approval for automatic delivery\n' +
       // AUDITARIA_HIVE_FEATURE
-      '  /hive delivery <auto|manual>    Auto-push peer messages, or hold them for hive_check\n' +
-      '  /hive deliver                   Hand pending messages to the model (approve mode)\n' +
+      '  /hive delivery <auto|manual>    Hold mail (default) or allow automatic model turns\n' +
+      '  /hive deliver                   Hand only pending messages to the model once\n' +
       "  /hive trust|untrust <nick>      Change a peer's trust hive-wide\n" +
       '  /hive remove <nick>             Revoke a node (lost machine)\n' +
       '  /hive leave                     Disconnect and disable autoconnect\n' +
@@ -1475,14 +1465,14 @@ export const hiveCommand: SlashCommand = {
     },
     {
       name: 'mode',
-      description: 'Set delivery mode. Usage: /hive mode <main|approve>',
+      description: 'Set approval mode. Usage: /hive mode <main|approve>',
       kind: CommandKind.BUILT_IN,
       autoExecute: false,
       action: modeAction,
     },
     {
       name: 'deliver',
-      description: 'Hand pending hive messages to the model (approve mode)',
+      description: 'Hand only pending Hive messages to the model once',
       kind: CommandKind.BUILT_IN,
       autoExecute: true,
       action: deliverAction,
@@ -1490,7 +1480,8 @@ export const hiveCommand: SlashCommand = {
     // AUDITARIA_HIVE_FEATURE
     {
       name: 'delivery',
-      description: 'Auto-push vs pull. Usage: /hive delivery <auto|manual>',
+      description:
+        'Hold mail (default) or allow automatic turns. Usage: /hive delivery <auto|manual>',
       kind: CommandKind.BUILT_IN,
       autoExecute: false,
       action: deliveryAction,

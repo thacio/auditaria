@@ -84,17 +84,62 @@ it('starts once and restores the explicitly joined host without opening a tunnel
   expect(address?.url).toMatch(/^http:\/\/127\.0\.0\.1:/);
   expect(hiveOverview().joined).toBe(false);
   await command('join');
-  await getActiveHiveService()!.connect({});
+  const host = getActiveHiveService()!;
+  await host.connect({});
   const id = loadHiveConfig().nodeId;
+  const worker = createHivePeer(acquireWorkerInstance(), { temporary: true });
+  try {
+    await vi.waitFor(() => expect(worker.state()).toBe('online'), {
+      timeout: 10000,
+    });
+    const sent = await worker.call('hive_send', {
+      to: host.getNickname(),
+      body: 'Keep this until the host checks.',
+    });
+    expect(sent.isError).toBe(false);
+    expect(sent.content).toContain('pull-only');
+    await vi.waitFor(() => expect(host.getUnreadCount()).toBe(1));
+  } finally {
+    worker.dispose();
+  }
   await stopHiveIfRunning();
   saveHiveConfig({ ...loadHiveConfig(), hub: { port: 0 } });
   await initializeAutomaticHive(config);
-  await getActiveHiveService()!.connect({});
+  const restored = getActiveHiveService()!;
+  await restored.connect({});
+  expect(restored.getDeliveryMode()).toBe('manual');
+  expect(await restored.check({})).toContain(
+    'Keep this until the host checks.',
+  );
+  expect(restored.getUnreadCount()).toBe(0);
   expect(hiveOverview().peers.map((p) => p.id)).toEqual([id]);
   expect((await automaticHiveConnection())?.relayFingerprint).toBe(
     address?.relayFingerprint,
   );
   expect(hiveOverview().connection).toBe('local');
+}, 60000);
+
+it('advertises manual by default and changes delivery without submitting a model prompt', async () => {
+  expect(await command('delivery')).toContain('Current delivery: manual');
+  await command('start');
+  await command('join');
+  const host = getActiveHiveService()!;
+  await host.connect({});
+  await vi.waitFor(() =>
+    expect(host.getRoster()[0]?.card.deliveryMode).toBe('manual'),
+  );
+  expect(await command('delivery', 'auto')).toContain('set to auto');
+  await stopHiveIfRunning();
+  saveHiveConfig({ ...loadHiveConfig(), hub: { port: 0 } });
+  await autoConnectHive(config);
+  const resumed = getActiveHiveService()!;
+  await resumed.connect({});
+  expect(resumed.getDeliveryMode()).toBe('auto');
+  expect(await command('delivery', 'manual')).toContain('set to manual');
+  expect(loadHiveConfig().delivery).toBe('manual');
+  await vi.waitFor(() =>
+    expect(resumed.getRoster()[0]?.card.deliveryMode).toBe('manual'),
+  );
 }, 60000);
 
 it('opts standalone agents in only on the automatic host and honors explicit leave', async () => {

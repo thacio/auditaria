@@ -79,6 +79,66 @@ afterEach(async () => {
   fs.rmSync(state.dir, { recursive: true, force: true });
 });
 
+function idleHost() {
+  state.external = false;
+  vi.spyOn(service['client'], 'isOnline').mockReturnValue(true);
+  service['isBoundaryIdle'] = () => true;
+  // Drive each boundary explicitly, including races with pulls and mode changes.
+  service['scheduleDrain'] = vi.fn();
+  const turn = vi.fn(async () => ({ ok: true, retrySafe: true }));
+  service['processEnvelope'] = turn;
+  return turn;
+}
+
+it('keeps direct and broadcast mail for hive_check by default, even when idle', async () => {
+  const turn = idleHost();
+  service['onInboundEnvelope']({ ...entry.env, to: 'host' });
+  service['onInboundEnvelope']({
+    ...entry.env,
+    id: 'broadcast',
+    body: 'team news',
+  });
+  await service['drainNext']();
+  expect(turn).not.toHaveBeenCalled();
+  expect(service.getUnreadCount()).toBe(2);
+  expect(await service.status({})).toContain('Hive delivery: MANUAL');
+  const pulled = await service.check({});
+  expect(pulled).toContain(entry.env.body);
+  expect(pulled).toContain('team news');
+  expect(service.getUnreadCount()).toBe(0);
+  expect(service['localDlq'].size).toBe(0);
+});
+
+it('limits one-shot delivery to the approved mail even if hive_check wins a race', async () => {
+  const turn = idleHost();
+  service['onInboundEnvelope'](entry.env);
+  expect(service.approveDelivery()).toBe(1);
+  await service.check({});
+  service['onInboundEnvelope']({ ...entry.env, id: 'next' });
+  await service['drainNext']();
+  expect(turn).not.toHaveBeenCalled();
+  expect(service.approveDelivery()).toBe(1);
+  await service['drainNext']();
+  expect(turn).toHaveBeenCalledTimes(1);
+  expect(service.getUnreadCount()).toBe(0);
+  expect(service.getDeliveryMode()).toBe('manual');
+});
+
+it('rechecks delivery after waiting for the turn lock and honors an explicit opt-in', async () => {
+  const turn = idleHost();
+  service.setDeliveryMode('auto');
+  service['onInboundEnvelope'](entry.env);
+  const waiting = service['drainNext']();
+  service.setDeliveryMode('manual');
+  await waiting;
+  expect(turn).not.toHaveBeenCalled();
+  expect(service.getUnreadCount()).toBe(1);
+  service.setDeliveryMode('auto');
+  await service['drainNext']();
+  expect(turn).toHaveBeenCalledTimes(1);
+  expect(service.getUnreadCount()).toBe(0);
+});
+
 it('hands even short external messages off as ASCII while fetching complete content', async () => {
   const prompt = service['buildDeliveryPrompt'](entry, 'consult');
   expect(prompt).toMatch(/^[\x20-\x7e]+$/);

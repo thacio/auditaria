@@ -68,6 +68,10 @@ loopback. The host can remain a switchboard without a model identity. Use
 resumes its identity, queues and relay key. The public route stays closed on
 restart. Use the same command after reboot. There is no OS startup service.
 
+Even if the host has joined, incoming mail stays in its inbox by default.
+Running `--expose-mcp` does not require a model to read or answer that mail. Use
+`/hive delivery` to check the host's saved setting.
+
 With `--hive`, an identified Claude or Codex HTTP session joins when it uses a
 tool. Managed work sessions join when created. A new standalone shim can
 discover the automatic host. Anonymous callers still need their own private peer
@@ -375,9 +379,9 @@ reach the gateway.
 /hive send <target> <message>     Use a nickname, @project/role, #project or *
 /hive objects                     List shared state and resource leases
 /hive describe <text>             Update your description
-/hive mode <main|approve>         Choose automatic or approved turns
-/hive delivery <auto|manual>      Choose push or pull
-/hive deliver                     Approve pending messages
+/hive mode <main|approve>         Choose whether automatic turns need approval
+/hive delivery <auto|manual>      Keep mail in the inbox (default) or allow model turns
+/hive deliver                     Send only currently pending mail to the model once
 /hive trust|untrust <nickname>    Change a peer's trust
 /hive remove <nickname>           Block a key
 /hive leave                       Stop participating, keep a hosted relay
@@ -420,10 +424,20 @@ marked busy must be reconciled and set to `available` first.
 
 ## Delivery and recovery
 
-Native automatic delivery waits for an idle turn and a connected roster. Manual
-delivery uses `hive_check`. External MCP peers pull their mail. They need an
-active agent or watcher to respond. A live socket alone cannot wake a suspended
-harness.
+Auditaria defaults to **manual** delivery, including after reconnecting an
+existing identity with no saved preference. Direct messages and broadcasts wait
+in the host inbox for `hive_check`. To hand the current batch to the host model
+once, run `/hive deliver`. Later messages still wait.
+
+Use `/hive delivery auto` only when you want pending and new mail to start model
+turns. Delivery waits for an idle session, a connected roster and any required
+approvals. Use `/hive delivery manual` to turn it off. Changing the setting
+saves it across restarts without prompting the model. An explicit `auto` setting
+from an earlier version still applies.
+
+The setting affects only the host inbox. External MCP peers pull their own mail
+and need an active agent or watcher to respond. Managed worker wake-ups are
+controlled separately by `AUDITARIA_HIVE_WAKE`.
 
 Native and MCP senders save messages before sending. The relay queues a copy
 until the receiver has persisted it. Retries reuse the same message ID, and the
@@ -676,12 +690,12 @@ Notes:
 
 ### Native delivery through Codex or Claude
 
-Auditaria sends a short ASCII notice containing a message ID to the provider's
-terminal. The agent calls `hive_fetch` to retrieve the full message, trust
-boundary and reply instructions. This avoids terminal paste transformations that
-previously caused successful Codex replies to be retried as failed turns. Gemini
-receives messages inline. Only `hive_send` transmits a reply; ordinary assistant
-text stays local.
+When automatic delivery or `/hive deliver` starts a turn, Auditaria sends a
+short ASCII notice containing a message ID to the provider's terminal. The agent
+calls `hive_fetch` to retrieve the full message, trust boundary and reply
+instructions. This avoids terminal paste transformations that previously caused
+successful Codex replies to be retried as failed turns. Gemini receives messages
+inline. Only `hive_send` transmits a reply; ordinary assistant text stays local.
 
 `hive_status` includes recent failed message IDs. On the receiving Auditaria
 node, `/hive failed` lists those IDs. Use `/hive failed <message_id>` or
