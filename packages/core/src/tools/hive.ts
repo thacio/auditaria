@@ -207,7 +207,7 @@ export class HiveConnectTool extends BaseDeclarativeTool<
     super(
       HiveConnectTool.Name,
       'HiveConnect',
-      'Join as this Auditaria node. Omit invite for local discovery. Use hive_status to discover saved Hive IDs. Set project and role for routing. For remote enrollment use an invite from the user. Use hive_send to reply. Only automatic delivery wakes this session.',
+      'HOST ONLY. This joins or edits the shared Auditaria host identity. Independent Claude Code and Codex sessions must use hive_join_local on their own Hive server. Hosting a relay or naming a project requires no host enrollment. Use only when this Auditaria session itself should receive messages. Call hive_status first.',
       Kind.Communicate,
       {
         type: 'object',
@@ -488,7 +488,7 @@ export class HiveStatusTool extends BaseDeclarativeTool<
     super(
       HiveStatusTool.Name,
       'HiveStatus',
-      'Show the hive roster (who is connected, their machine, current status, self-description and capabilities), connection state and unread count. ' +
+      'Auditaria host identity and inbox. Independent sessions must use hive_status on the server offering hive_join_local. Show the hive roster (who is connected, their machine, current status, self-description and capabilities), connection state and unread count. ' +
         // AUDITARIA_HIVE_FEATURE: report the live delivery mode + pending count.
         'It also reports YOUR current delivery mode (auto vs manual) and pending message count at the top; in MANUAL mode (auto-push OFF) you must keep pulling with hive_check to receive peer messages. ' +
         'Filter by project, role or online_only. Before joining, discover local Hive IDs. ' +
@@ -633,7 +633,7 @@ export class HiveFetchTool extends BaseDeclarativeTool<
     super(
       HiveFetchTool.Name,
       'HiveFetch',
-      'Retrieve the full content and reply instructions of a hive message by its id. ' +
+      'Read a host message by id, including a failed delivery listed in hive_status. Reading a failure does not retry or acknowledge it. Check for a resend before taking action. ' +
         'External-provider delivery uses a short notice with a message_id instead of typing the body into the terminal. Call this tool when the notice asks you to, even for short messages. ' +
         'By default it returns the whole message; the result begins with a one-line header stating the total line/char count and the range shown. ' +
         'If your environment truncated the result (the message is cut off mid-way), call again with offset/limit to page through it in smaller pieces (like reading a file): offset is the 1-based line to start from, limit is the number of lines. ' +

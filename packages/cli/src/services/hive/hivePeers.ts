@@ -191,6 +191,7 @@ export function createHivePeers(
       const id = sessionKey(caller, managed);
       const session = id ? sessions.get(id) : undefined;
       if (!session || session.peer.state() !== 'online') return;
+      session.lastUsed = Date.now();
       const pending = session.peer.unread();
       if (pending)
         return 'Hive has ' + pending + ' unread message(s). Use hive_check.';

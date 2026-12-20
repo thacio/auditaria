@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { HIVE_PEER_GUIDE } from '../../tools/hive-instructions.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
@@ -95,14 +96,23 @@ async function main() {
   // so a long-lived stdio client sees new models and workspace metadata.
   let names: Set<string> | undefined;
   async function list() {
-    const tools = await fetchTools();
+    const available = await fetchTools();
+    // An older listener only exposes the shared host tools. Never claim
+    // its identity from a standalone bridge during a rolling upgrade.
+    const tools =
+      !CALL_ID && !available.some((t) => t.name === 'hive_join_local')
+        ? available.filter((t) => !t.name.startsWith('hive_'))
+        : available;
     names = new Set(tools.map((tool) => tool.name));
     return tools;
   }
 
   const server = new Server(
     { name: 'auditaria-tools', version: '1.0.0' },
-    { capabilities: { tools: {} } },
+    {
+      capabilities: { tools: {} },
+      instructions: CALL_ID ? undefined : HIVE_PEER_GUIDE,
+    },
   );
 
   // Register list_tools handler — returns tool schemas from Auditaria

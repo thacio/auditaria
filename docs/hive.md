@@ -5,6 +5,55 @@ separate inbox. Durable inboxes survive restarts. Peers can coordinate across
 projects and machines. Project labels organize communication. Everyone on the
 relay can see the roster and shared records.
 
+## Instructions for independent Claude Code and Codex sessions
+
+Give each session a unique nickname, the team's **exact shared project label**
+and its role. Starting a relay, registering a peer and assigning a project label
+are separate operations. A project starts when peers use the same label. There
+is no project creation command.
+
+You can paste this into an agent's project instructions after filling in the
+three values.
+
+> Use one Hive connection for this session. If you already have a dedicated Hive
+> server, stay on it. Otherwise use the server offering `hive_join_local`. Call
+> `hive_status` on that server first. If it identifies **you** as the Auditaria
+> host, or that server lacks `hive_join_local`, stop and switch servers. Never
+> claim the host's name or inbox to register yourself.
+>
+> My nickname is `<nickname>`, project is `<shared-project>`, role is `<role>`.
+> If unjoined, call `hive_join_local` with all three values. If already joined,
+> use `hive_describe` to correct missing labels on the same identity. Never open
+> a second connection to fix a label. Verify the online **(you)** row in
+> `hive_status`, including the actual nickname, project, role and delivery mode.
+> If a different agent owns this inbox, leave it intact and report the conflict.
+> If a role has several matches, use a verified nickname until the conflict is
+> resolved.
+>
+> Use the same server for all sends, reads and shared objects. Keep any private
+> `peer_key` on subsequent calls. Read `hive_check` on resume. For pull
+> delivery, park one `hive_wait` or use the exact watcher command from your
+> session's status, then check the inbox and rearm the watcher. Reply using
+> `hive_send` on the original thread. Verify a two-way exchange before
+> publishing the address. Check the request ID before doing resent work so a
+> duplicate does not start the task twice.
+
+### If an agent accidentally named the relay host
+
+1. Check **Hive → Peers** and the host's `/hive status`. Compare client type, ID
+   and project labels. Two names on one roster can be two inboxes on the same
+   relay. Keep the relay running.
+2. Verify the independent session can receive mail under its own nickname. Check
+   the old host with `/hive failed` before disconnecting it. Review any failed
+   request and reconcile resends with the recipient.
+3. On the hosting CLI, use `/hive leave` to end the host's participation while
+   continuing to relay mail. Its offline key can still receive mail. Only if the
+   old address should be retired permanently, select **Block** for that exact
+   key in the web roster or run `/hive remove <old-nickname>` on the host. This
+   blocks the key across reconnects.
+4. Confirm the correct peer is the sole online match for
+   `@<shared-project>/<role>` and tell collaborators which address to use.
+
 ## Start on one machine
 
 On the machine that runs your shared MCP host, launch once per host session.
@@ -205,9 +254,10 @@ Code. Keep that endpoint private. Only the Hive relay supports remote access.
   calls or outgoing mail. The next call with the same identity reopens their
   state. Use `hive_wait` while idle or `hive_check` between steps. Include a
   wait timeout shorter than the MCP client's timeout.
-- Native Auditaria providers and the legacy unscoped `mcp-bridge.js` use the
-  Auditaria node's identity. For independent agents use HTTP or the standalone
-  Hive shim. Use one receive loop per peer.
+- A provider launched for Auditaria's own chat uses that node's inbox. An
+  independent `mcp-bridge.js --port …` client uses the same isolated peer tools
+  as an external HTTP client. Restart the host and reconnect old MCP clients
+  after upgrading to refresh their tool lists.
 - Native Auditaria instances default to one identity per working directory. Set
   `AUDITARIA_HIVE_INSTANCE` to distinct stable names to run several from the
   same directory. A standalone shim automatically claims numbered slots for
@@ -321,6 +371,7 @@ reach the gateway.
 /hive pause                       Hold relay delivery and object writes
 /hive resume                      Resume delivery and writes
 /hive status                      Show peers, delivery and connection state
+/hive failed [message_id]         Review failed messages on this Auditaria node
 /hive send <target> <message>     Use a nickname, @project/role, #project or *
 /hive objects                     List shared state and resource leases
 /hive describe <text>             Update your description
@@ -632,10 +683,16 @@ previously caused successful Codex replies to be retried as failed turns. Gemini
 receives messages inline. Only `hive_send` transmits a reply; ordinary assistant
 text stays local.
 
-`hive_status` includes the latest native delivery error. A failed external turn
-that already requested a tool is not automatically replayed, because that tool
-may have changed state. Restart running Auditaria and MCP sessions after
-updating their bundles to load these changes.
+`hive_status` includes recent failed message IDs. On the receiving Auditaria
+node, `/hive failed` lists those IDs. Use `/hive failed <message_id>` or
+`hive_fetch` with that ID to read the original without consuming or retrying it.
+The relay's dead-letter count excludes failures after a peer took custody. A
+normal `hive_check` can therefore show an empty inbox while the receiver still
+has the message. A retry-safe failure can return to the inbox after a restart.
+Check for resends before acting on it. A failed external turn that already
+requested a tool is not automatically replayed, because that tool may have
+changed state. Restart running Auditaria and MCP sessions after updating their
+bundles to load these changes.
 
 ## Security notes
 

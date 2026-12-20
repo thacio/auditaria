@@ -1599,6 +1599,8 @@ export class ProviderManager {
       mcpServers: this.mcpServers, // AUDITARIA_CLAUDE_PROVIDER: MCP passthrough
       toolBridgePort: this.toolExecutorServer?.getPort() ?? undefined, // AUDITARIA_CLAUDE_PROVIDER
       toolBridgeScript: this.bridgeScriptPath, // AUDITARIA_CLAUDE_PROVIDER
+      // AUDITARIA_HIVE_FEATURE: this provider participates as the host. Standalone drivers keep separate inboxes.
+      toolBridgeCallId: this.toolExecutorServer?.nativeCallId,
       reasoningEffort: getProviderReasoningEffort(this.config),
       // AUDITARIA_TOOL_RESTRICTION: Block Claude native tools when policy has global deny
       ...(this.config.type === 'claude-cli' && hasGlobalDeny

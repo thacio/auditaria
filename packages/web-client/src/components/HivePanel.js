@@ -116,6 +116,7 @@ function renderPeers() {
           p.online ? p.status || 'online' : 'offline',
           p.project,
           p.role,
+          p.clientKind === 'auditaria' ? 'Auditaria node' : 'independent agent',
           p.provider,
           p.machine,
           p.temporary ? 'temporary' : 'durable',

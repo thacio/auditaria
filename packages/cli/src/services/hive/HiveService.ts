@@ -342,6 +342,20 @@ export class HiveService implements HiveTransport {
     this.inbox.load();
 
     this.localDlq.load();
+    // A crash can interrupt a durable move between the two queues. An
+    // already-redriven entry wins only if its retry counter advanced.
+    if (this.localDlq.size && this.inbox.size) {
+      const pending = new Map(
+        this.inbox.entries().map((item) => [item.value.env.id, item]),
+      );
+      for (const failed of this.localDlq.entries()) {
+        const item = pending.get(failed.value.env.id);
+        if (!item) continue;
+        if ((item.value.dlqRedrives ?? 0) > (failed.value.dlqRedrives ?? 0))
+          this.localDlq.ack(failed.seq);
+        else this.inbox.ack(item.seq);
+      }
+    }
     this.seen.load();
     this.processedSeen.load();
     // Recover the crash window between inbox fsync and recording the id.
@@ -913,17 +927,18 @@ export class HiveService implements HiveTransport {
     // double the side effect. Dead-letter immediately instead of retrying.
     const giveUp = !retrySafe || n >= MAX_DELIVERY_ATTEMPTS;
     if (giveUp) {
-      this.inbox.ack(seq);
+      // Persist the failure before relinquishing inbox custody.
       // Record whether this dead-letter is safe to redrive later: true only if
       // no tool ran (retrySafe). Any existing dlqRedrives count on the entry is
       // preserved by the spread.
-      this.localDlq.enqueue({ ...value, dlqRetrySafe: retrySafe }, false);
+      this.localDlq.enqueue({ ...value, dlqRetrySafe: retrySafe });
+      this.inbox.ack(seq);
       this.deliveryAttempts.delete(id);
       const why = !retrySafe
         ? 'the turn failed after already running a tool (not safe to retry)'
         : `the agent turn failed ${n} times`;
       this.uiInfo(
-        `◇ hive: gave up on the message from ${value.fromNickname} — ${why} (moved to dead-letter).`,
+        `◇ hive: gave up on the message from ${value.fromNickname} — ${why} (moved to dead-letter). Inspect with /hive failed ${id}.`,
       );
       void this.sendSystemNotice(
         value.env.from,
@@ -1089,8 +1104,8 @@ export class HiveService implements HiveTransport {
       if (this.inProgress.has(value.env.id)) continue;
       const ttlMs = (value.env.ttlSec || DEFAULT_TTL_SEC) * 1000;
       if (now - value.receivedAt > ttlMs) {
+        this.localDlq.enqueue(value);
         this.inbox.ack(seq);
-        this.localDlq.enqueue(value, false);
         this.holdNoticed.delete(value.env.id);
         void this.sendSystemNotice(
           value.env.from,
@@ -1455,10 +1470,44 @@ export class HiveService implements HiveTransport {
     );
   }
 
+  /** Inspect failures without acknowledging them, retrying a turn or sending mail. */
+  failedDelivery(id?: string): string {
+    const entries = this.localDlq.entries();
+    if (!id) {
+      if (!entries.length)
+        return 'No failed deliveries in this Auditaria inbox.';
+      return [
+        'Failed deliveries on this Auditaria node (' +
+          entries.length +
+          '). Review with /hive failed <message_id> or hive_fetch. Check for a resend before acting.',
+        ...entries
+          .slice(-20)
+          .reverse()
+          .map(
+            ({ value }) =>
+              value.env.id +
+              ' from ' +
+              sanitizeInline(value.fromNickname, 60) +
+              ' · ' +
+              (value.dlqRetrySafe
+                ? 'failed before any known tool use'
+                : 'expired or possible prior tool use'),
+          ),
+      ].join('\n');
+    }
+    const item = entries.find(({ value }) => value.env.id === id)?.value;
+    if (!item) return '';
+    return (
+      'Failed delivery. Read-only review. Check for previous actions and resends before doing any work.\n' +
+      buildFencedMessage(item, this.currentTrust(item))
+    );
+  }
+
   async fetch(params: HiveFetchParams): Promise<string> {
     const id = (params.message_id ?? '').trim();
-    const held = this.deliveryContent.get(id);
-    if (!held) {
+    const block =
+      (id && this.failedDelivery(id)) || this.deliveryContent.get(id)?.block;
+    if (!block) {
       return (
         `No held content for message_id "${id}". It may already have been ` +
         `processed or expired, or the message was delivered inline. Check your ` +
@@ -1469,7 +1518,7 @@ export class HiveService implements HiveTransport {
     // big tool result: offset is a 1-based line, limit a line count; default is
     // the whole message. A header (which survives head-truncation) states the
     // totals and the range so the model knows whether to page for more.
-    const lines = held.block.split('\n');
+    const lines = block.split('\n');
     const total = lines.length;
     const start = Math.min(
       Math.max(1, Math.floor(params.offset ?? 1)) - 1,
@@ -1483,8 +1532,8 @@ export class HiveService implements HiveTransport {
     const slice = lines.slice(start, end).join('\n');
     const complete = start === 0 && end === total;
     const header = complete
-      ? `[hive_fetch ${id}: ${total} lines, ${held.block.length} chars — complete]`
-      : `[hive_fetch ${id}: lines ${start + 1}-${end} of ${total} (${held.block.length} chars total)` +
+      ? `[hive_fetch ${id}: ${total} lines, ${block.length} chars — complete]`
+      : `[hive_fetch ${id}: lines ${start + 1}-${end} of ${total} (${block.length} chars total)` +
         (end < total ? `; call again with offset=${end + 1} for more` : '') +
         `]`;
     return `${header}\n${slice}`;
@@ -1701,7 +1750,7 @@ export class HiveService implements HiveTransport {
       this.client.updateCard(this.buildCard());
     }
     const text =
-      'Connected as "' +
+      'Auditaria host identity. This inbox belongs to the host session. Independent agents use hive_join_local on their own server. Connected as "' +
       this.getNickname() +
       '" on this Auditaria node. Use hive_status for the roster.';
     return `${text}\n\n${HIVE_CAPABILITIES_GUIDE}`;
@@ -1795,6 +1844,10 @@ export class HiveService implements HiveTransport {
         ? [`Last delivery error: ${this.lastDeliveryError}`]
         : []),
     );
+    lines.unshift(
+      'Auditaria host identity and inbox. Independent sessions must use hive_join_local on their own Hive server.',
+    );
+    if (this.localDlq.size) lines.push(this.failedDelivery());
     // AUDITARIA_HIVE_FEATURE: always surface the current delivery posture first.
     lines.push(this.deliveryStateLine(), this.outbox.summary);
     if (this.getDeliveryMode() === 'manual') {
@@ -1832,7 +1885,9 @@ export class HiveService implements HiveTransport {
         ]
           .filter(Boolean)
           .join(', ');
-        lines.push(`- ${c.nickname} [${bits}]`);
+        lines.push(
+          `- ${c.nickname}${c.nodeId === this.savedConfig.nodeId ? ' (this Auditaria node)' : ''} [${bits}]`,
+        );
         if (c.selfDescription) {
           // Rendered on a single roster line — collapse to inline so a
           // newline in the (peer-authored) description can't inject rows.

@@ -96,6 +96,31 @@ it('hands even short external messages off as ASCII while fetching complete cont
   expect(fetched).toContain('The peer expects a reply.');
 });
 
+it('preserves failed host mail for read-only inspection after the inbox entry is gone', async () => {
+  const seq = service['inbox'].enqueue(entry);
+  service['handleDeliveryFailure']({ seq, value: entry }, false);
+  expect(service['inbox'].size).toBe(0);
+  expect(service.failedDelivery()).toContain(entry.env.id);
+  expect(await service.status({})).toContain('/hive failed');
+  expect(await service.fetch({ message_id: entry.env.id })).toContain(
+    entry.env.body,
+  );
+  expect(service.failedDelivery(entry.env.id)).toContain('Read-only review');
+  expect(service['localDlq'].size).toBe(1);
+  expect(service['processedSeen'].has(entry.env.id)).toBe(false);
+});
+
+it('keeps inbox custody if persisting a failed delivery fails', () => {
+  const seq = service['inbox'].enqueue(entry);
+  vi.spyOn(service['localDlq'], 'enqueue').mockImplementationOnce(() => {
+    throw new Error('disk full');
+  });
+  expect(() =>
+    service['handleDeliveryFailure']({ seq, value: entry }, false),
+  ).toThrow('disk full');
+  expect(service['inbox'].size).toBe(1);
+});
+
 it('keeps Gemini delivery inline', () => {
   state.external = false;
   expect(service['buildDeliveryPrompt'](entry, 'full')).toContain(

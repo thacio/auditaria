@@ -58,6 +58,9 @@ export function resolveRecipient(
 
 export function routeInfo(card: AgentCard): string[] {
   return [
+    card.clientKind === 'auditaria'
+      ? 'client=Auditaria host'
+      : 'client=independent',
     card.project ? 'project=' + card.project : '',
     card.role ? 'role=' + card.role : '',
   ].filter(Boolean);

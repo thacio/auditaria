@@ -296,7 +296,7 @@ async function startAction(): Promise<SlashCommandActionReturn> {
     await startHubOnly();
     return msg(
       'info',
-      'Local Hive is ready. Agents can call hive_join_local. Use /hive join to participate here, or /hive expose to enable remote access.',
+      'Local Hive is ready. Keep this host unjoined for relay-only use. Independent agents should check hive_status and use hive_join_local on the same server with their nickname, shared project and role. /hive join enrolls this host. /hive expose enables remote access.',
     );
   } catch (e) {
     await teardown();
@@ -346,6 +346,7 @@ export function hiveOverview() {
             authority,
             sponsoredBy,
             remote,
+            clientKind: card.clientKind,
             id: card.nodeId,
             nickname: card.nickname,
             project: card.project,
@@ -1161,12 +1162,13 @@ async function defaultAction(
     'Auditaria Hive — hands-free messaging between your own agent instances\n\n' +
       'Usage:\n' +
       '  /hive start                     Host a local hub (no tunnel)\n  /hive expose | unexpose          Open or close remote access\n' +
-      '  /hive join [invite]             Join as a peer (no arguments = the saved/local hive)\n' +
+      '  /hive join [invite]             Enroll this Auditaria node. External agents use hive_join_local on their own server.\n' +
       '  /hive invite [--full|--mcp|--local] Mint an invite (default consult)\n' +
       '  /hive status                    Roster, queues, connection state\n' +
       '  /hive send <nick|*> <message>   Message a peer; * = hive-wide chat\n' +
       '  /hive objects                   List shared hive objects (resources, checklists, roadmaps)\n' +
       '  /hive describe <text>           Set your roster self-description\n' +
+      '  /hive failed [message_id]        Review failed host deliveries without retrying\n' +
       '  /hive mode <main|approve>       Hands-free delivery vs per-message approval\n' +
       // AUDITARIA_HIVE_FEATURE
       '  /hive delivery <auto|manual>    Auto-push peer messages, or hold them for hive_check\n' +
@@ -1221,7 +1223,9 @@ export function initializeHiveConnector(config: Config): void {
         connecting = false;
       }
     },
-    () => formatDiscovery(),
+    () =>
+      'Auditaria host is not participating. A relay can host without joining. Independent sessions should use hive_join_local on their own server.\n' +
+      formatDiscovery(),
   );
 }
 
@@ -1432,6 +1436,28 @@ export const hiveCommand: SlashCommand = {
       kind: CommandKind.BUILT_IN,
       autoExecute: true,
       action: statusAction,
+    },
+    {
+      name: 'failed',
+      description:
+        'Inspect failed host deliveries without retrying. Use /hive failed [message_id].',
+      kind: CommandKind.BUILT_IN,
+      autoExecute: false,
+      action: async (_context, args) => {
+        const service = getActiveHiveService();
+        if (!service)
+          return msg(
+            'error',
+            'No active Auditaria inbox. This command inspects the current host session only.',
+          );
+        const text = service.failedDelivery(args.trim());
+        return text
+          ? msg('info', text)
+          : msg(
+              'error',
+              'No failed delivery with that ID. Use /hive failed for recent IDs.',
+            );
+      },
     },
     {
       name: 'send',

@@ -29,7 +29,9 @@ import type { ToolRegistry } from '../../../../core/src/tools/tool-registry.js';
 vi.mock('../../../../core/src/utils/partUtils.js', () => ({
   partToString: String,
 }));
-vi.mock('../../../../core/src/workflow/structuredOutputTool.js', () => ({}));
+vi.mock('../../../../core/src/workflow/structuredOutputTool.js', () => ({
+  structuredOutputSchemaFor: () => undefined,
+}));
 
 let dir: string;
 let hub: HiveHubHandle;
@@ -70,6 +72,7 @@ beforeEach(async () => {
         name: 'hive_connect',
         constructor: { Bridgeable: true },
         schema: { name: 'hive_connect' },
+        buildAndExecute: async () => ({ llmContent: 'Native Auditaria inbox' }),
       },
       {
         name: 'delegate',
@@ -134,6 +137,96 @@ function client(id: string | undefined, scope = '') {
     };
   };
 }
+
+it('routes a standalone --port bridge to an independent inbox and reserves the native identity for the host provider', async () => {
+  registerHiveMcpBridge(() =>
+    createHivePeers(undefined, async () => discoverHives()[0]),
+  );
+  const origin = 'http://127.0.0.1:' + port;
+  const caller = { provider: 'claude', nativeSessionId: randomUUID() };
+  const list = async (callId = '') => {
+    const res = await fetch(
+      origin +
+        '/tools' +
+        (callId ? '?callId=' + encodeURIComponent(callId) : ''),
+    );
+    const tools = (await res.json()) as Array<{ name: string }>;
+    return tools.map((t) => t.name);
+  };
+  const invoke = async (
+    tool: string,
+    params: Record<string, unknown> = {},
+    callId?: string,
+  ) => {
+    const res = await fetch(origin + '/execute', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ tool, params, caller, callId }),
+    });
+    return (await res.json()) as { content: string; isError: boolean };
+  };
+  expect(await list()).toContain('hive_join_local');
+  await invoke('ordinary');
+  expect(fs.existsSync(path.join(dir, '.auditaria', 'hive', 'shim'))).toBe(
+    false,
+  );
+  expect(await list(server.nativeCallId)).not.toContain('hive_join_local');
+  expect(await list('stale-provider')).not.toContain('hive_connect');
+  expect((await invoke('hive_connect', {}, 'stale-provider')).isError).toBe(
+    true,
+  );
+  expect((await invoke('hive_connect', {}, server.nativeCallId)).content).toBe(
+    'Native Auditaria inbox',
+  );
+  expect(hub.listRoster()).toHaveLength(0);
+  const result = await invoke('hive_connect', { nickname: 'game-dev' });
+  expect(result.content).toContain('Independent Hive peer');
+  expect(result.content).toContain('No complete role route');
+  const dev = hub.listRoster()[0].card;
+  expect(dev.clientKind).toBe('mcp-shim');
+  expect(
+    (await invoke('hive_describe', { project: 'game', role: 'development' }))
+      .isError,
+  ).toBe(false);
+  await vi.waitFor(async () =>
+    expect((await invoke('hive_status')).content).toContain(
+      'Verified route @game/development',
+    ),
+  );
+  expect(hub.listRoster().map((e) => e.card.nodeId)).toEqual([dev.nodeId]);
+  const other = client(randomUUID());
+  await other('hive_join_local', {
+    nickname: 'other',
+    project: 'game',
+    role: 'development',
+  });
+  await vi.waitFor(async () =>
+    expect((await invoke('hive_status')).content).toContain(
+      'Ambiguous @game/development',
+    ),
+  );
+  expect(
+    (
+      await invoke('hive_send', {
+        to: '@game/development',
+        body: 'wrong recipient',
+      })
+    ).isError,
+  ).toBe(true);
+  await other('hive_describe', { role: 'marketing' });
+  await vi.waitFor(async () =>
+    expect((await invoke('hive_status')).content).toContain(
+      'Verified route @game/development',
+    ),
+  );
+  await other('hive_send', {
+    to: '@game/development',
+    body: 'Review this brief',
+  });
+  await vi.waitFor(async () =>
+    expect((await invoke('hive_check')).content).toContain('Review this brief'),
+  );
+}, 60000);
 
 it('enrolls identified sessions on ordinary calls, keeps inboxes independent and wakes managed workers for direct requests', async () => {
   registerHiveMcpBridge(() =>

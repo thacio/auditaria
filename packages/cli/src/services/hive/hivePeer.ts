@@ -18,6 +18,7 @@ import * as path from 'node:path';
 // Import the dependency-free leaf: the shim must not load the core runtime.
 import {
   HIVE_CAPABILITIES_GUIDE,
+  HIVE_PEER_GUIDE,
   HIVE_OBJECT_DESCRIPTION,
   HIVE_MANAGE_DESCRIPTION,
   HIVE_MANAGE_SCHEMA,
@@ -111,11 +112,7 @@ export const hivePeerTools = [
   {
     name: 'hive_join_local',
     description:
-      "Join the user's hive with ZERO configuration — no URL, invite, or passphrase needed. " +
-      'Works on any machine where the hive runs (a hub or an already-joined Auditaria): the saved ' +
-      'local connection is discovered automatically. Use this FIRST whenever you want to join. ' +
-      'Pick a short nickname for yourself and describe your role so peers know who you are. ' +
-      'If no local hive is found it says so — then ask the user for an invite line and use hive_connect.',
+      'Join as this independent agent. Call hive_status here first and keep using this same Hive server. Set nickname, project (the exact shared label, even if the folder differs) and role together. Verify the assigned nickname and route in hive_status. No invite needed for open local enrollment.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -141,6 +138,7 @@ export const hivePeerTools = [
   {
     name: 'hive_connect',
     description:
+      'Use hive_status here first. Prefer hive_join_local for an independent local session. Never join a second time through a different server to set a role. ' +
       "Join the user's Auditaria hive with an invite line — needed only when the hive runs on ANOTHER " +
       'machine (on this machine, hive_join_local needs no invite at all). The invite looks like ' +
       '"<url>#<passphrase>[.inv_token]" (a "/hive join" prefix is fine). ' +
@@ -172,7 +170,7 @@ export const hivePeerTools = [
   {
     name: 'hive_status',
     description:
-      'Show the hive roster (peers, status, trust, self-descriptions), your own identity and connection state.',
+      'Check your independent Hive identity, online state, exact project and role, inbox and delivery mode before joining, sending or resuming. Use this server for all Hive calls.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -258,11 +256,13 @@ export const hivePeerTools = [
   {
     name: 'hive_describe',
     description:
-      'Update how you appear on the roster: your self-description (your role / what you are working on) ' +
+      'Set your exact shared project and role without changing inboxes. You may also update your description ' +
       'and/or your nickname (a rename briefly reconnects — identity and inbox are kept).',
     inputSchema: {
       type: 'object',
       properties: {
+        project: { type: 'string', description: 'Shared project label' },
+        role: { type: 'string', description: 'Your routing role' },
         description: { type: 'string', description: 'New self-description' },
         nickname: { type: 'string', description: 'New roster nickname' },
       },
@@ -660,6 +660,36 @@ export function createHivePeer(
     return `Connection: ${client.getState()}. Roster: ${online}/${roster.length} peers online.`;
   };
 
+  const identityLine = (c: HiveWireClient) => {
+    const roster = c.getRoster();
+    const self = roster.find((e) => e.card.nodeId === cfg.nodeId)?.card;
+    const label = args.temporary ? 'Temporary worker' : 'Independent Hive peer';
+    const summary =
+      label + ' on this connection. Keep using this same Hive server. ';
+    if (!self || !c.isOnline())
+      return (
+        summary +
+        'Wait for online confirmation before advertising your address.'
+      );
+    const { project, role } = self;
+    if (!project || !role)
+      return (
+        summary +
+        'No complete role route. Use hive_describe with the exact shared project and role. A folder name can differ from the project.'
+      );
+    const matches = roster.filter(
+      (e) => e.online && e.card.project === project && e.card.role === role,
+    );
+    const route = '@' + project + '/' + role;
+    if (matches.length > 1)
+      return (
+        summary +
+        'Ambiguous ' +
+        route +
+        '. Send to the exact nickname until the conflict is resolved.'
+      );
+    return summary + 'Verified route ' + route + ' → ' + self.nickname + '.';
+  };
   const formatRoster = (roster: RosterEntry[]): string => {
     if (roster.length === 0) return 'No peers enrolled.';
     return roster
@@ -824,7 +854,7 @@ export function createHivePeer(
   };
 
   const notJoinedText = (): string =>
-    `Not joined to a hive yet (instance "${inst.key}").\n` +
+    `Not joined to a hive yet (instance "${inst.key}"). This is your independent Hive connection.\n` +
     `Call hive_join_local — it joins with ZERO configuration (no URL/passphrase) when the user's hive runs on this machine. ` +
     `Only if it finds nothing, ask the user for an invite line (/hive invite on an Auditaria node) and call hive_connect with it. ` +
     `Credentials persist for this directory, so joining is one-time.` +
@@ -869,6 +899,8 @@ export function createHivePeer(
   // Served to the client at initialize-time (Claude Code shows this to the
   // model), so every session knows how to stay reachable without being told.
   const SERVER_INSTRUCTIONS =
+    HIVE_PEER_GUIDE +
+    '\n' +
     `You are (or can become) a peer in the user's Auditaria hive — a private mesh of the user's own ` +
     `agents that exchange direct messages, broadcasts and votes. Delivery to you is PULL-ONLY: nothing ` +
     `interrupts you, you must look. Choose ONE receive loop; hive_wait consumes mail and therefore a parallel watcher may see nothing.\n` +
@@ -951,7 +983,7 @@ export function createHivePeer(
       return {
         t:
           `Joined the hive as "${c.getNickname() ?? cfg.nickname}" (trust: ${c.getTrust() ?? '?'}, instance "${inst.key}").${via}\n` +
-          `${formatRosterLine()}\n` +
+          `${identityLine(c)}\n${formatRosterLine()}\n` +
           formatRoster(c.getRoster()) +
           `\n\nYou can now hive_send to peers (wait_for_reply_sec asks and waits), hive_check for mail, or park in hive_wait between tasks.\n` +
           monitoringHint() +
@@ -1114,7 +1146,7 @@ export function createHivePeer(
               ? 'Trusted direct requests can start an idle worker turn. Read mail with hive_check.\n'
               : 'Delivery: this foreign client is PULL-ONLY — call hive_check/hive_wait to receive.\n') +
               `You are "${client.getNickname() ?? cfg.nickname}" (${client.getTrust() ?? '?'}), instance "${inst.key}", hive at ${host}, unread: ${inbox.size}${offlineNote}\n` +
-              `${monitoringHint()}\n` +
+              `${identityLine(client)}\n${monitoringHint()}\n` +
               `${formatRosterLine()}\n` +
               outbox.summary +
               '\n' +
@@ -1318,10 +1350,28 @@ export function createHivePeer(
         case 'hive_describe': {
           const desc = sanitizeInline(String(a['description'] ?? ''), 240);
           const nick = sanitizeInline(String(a['nickname'] ?? ''), 60);
-          if (!desc && !nick) {
-            return text('provide description and/or nickname', true);
-          }
-          if (desc) cfg.selfDescription = desc;
+          const project = label(a['project']);
+          const role = label(a['role']);
+          if (!desc && !nick && !project && !role)
+            return text(
+              'Provide a project, role, description or nickname.',
+              true,
+            );
+          const self = client
+            ?.getRoster()
+            .find((e) => e.card.nodeId === cfg.nodeId);
+          if (
+            project &&
+            self &&
+            (self.authority === 'coordinator' || self.sponsoredBy) &&
+            project !== self.card.project
+          )
+            return text(
+              'The host has fixed this identity to project ' +
+                self.card.project +
+                '.',
+              true,
+            );
           // A nickname is fixed at auth time, so a rename reconnects with the
           // same identity + saved credentials (inbox and enrollment survive).
           if (nick && client) {
@@ -1334,19 +1384,26 @@ export function createHivePeer(
             }
             const r = await joinAndReport(
               conn,
-              { nickname: nick, description: desc },
+              { nickname: nick, description: desc, project, role },
               { local: true },
             );
             return text(r.t, r.isError);
           }
           if (nick) cfg.nickname = nick;
+          if (desc) cfg.selfDescription = desc;
+          if (project) cfg.project = project;
+          if (role) cfg.role = role;
           saveShimConfig(inst, cfg);
-          if (desc) client?.updateCard({ selfDescription: desc });
+          client?.updateCard({
+            ...(desc ? { selfDescription: desc } : {}),
+            ...(project ? { project } : {}),
+            ...(role ? { role } : {}),
+          });
           return text(
-            `Card updated — ` +
-              (nick ? `nickname "${nick}" (applies once connected), ` : '') +
-              (desc ? `description: "${desc}"` : '') +
-              (client ? '' : ' (applies once connected)'),
+            'Card updated. ' +
+              (client
+                ? 'Confirm your nickname, project and role in hive_status before advertising the route.'
+                : 'Applies once connected.'),
           );
         }
         case 'hive_object': {

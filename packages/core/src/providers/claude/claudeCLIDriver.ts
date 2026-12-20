@@ -1002,6 +1002,9 @@ export class ClaudeCLIDriver
       for (const name of this.config.toolBridgeExclude ?? []) {
         bridgeArgs.push('--exclude', name);
       }
+      if (this.config.toolBridgeCallId) {
+        bridgeArgs.push('--call-id', this.config.toolBridgeCallId);
+      }
       claudeMcpServers['auditaria-tools'] = {
         type: 'stdio',
         command: process.execPath,

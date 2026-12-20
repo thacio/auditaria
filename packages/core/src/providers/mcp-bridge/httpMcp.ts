@@ -19,6 +19,7 @@ import type {
   ToolExecuteRequest,
   ToolExecuteResponse,
 } from './types.js';
+import { HIVE_PEER_GUIDE } from '../../tools/hive-instructions.js';
 import { callerFromMeta } from './agentBridgeContext.js';
 
 // Stateless transports cannot be reused. Their schema compiler can.
@@ -32,6 +33,7 @@ export async function serveMcp(
     request: ToolExecuteRequest,
     signal: AbortSignal,
   ) => Promise<ToolExecuteResponse>,
+  hasHivePeer = false,
 ): Promise<void> {
   // No cross-origin browser requests, DNS aliases or background SSE streams.
   const hosts = ['127.0.0.1', 'localhost'].map(
@@ -50,7 +52,11 @@ export async function serveMcp(
   }
   const server = new Server(
     { name: 'auditaria-tools', version: '1.0.0' },
-    { capabilities: { tools: {} }, jsonSchemaValidator },
+    {
+      capabilities: { tools: {} },
+      jsonSchemaValidator,
+      instructions: hasHivePeer ? HIVE_PEER_GUIDE : undefined,
+    },
   );
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
     tools: list(),

@@ -9,6 +9,7 @@ import {
   type IncomingMessage,
   type ServerResponse,
 } from 'http';
+import { randomUUID } from 'node:crypto';
 import { bridgeContext, type AgentBridgeScope } from './agentBridgeContext.js';
 import type { ToolRegistry } from '../../tools/tool-registry.js';
 import type { AnyDeclarativeTool } from '../../tools/tools.js';
@@ -78,6 +79,9 @@ export class ToolExecutorServer {
 
   // AUDITARIA_AGENT_SESSION: only issued scope ids can select a project.
   private hive?: HiveMcpBridge;
+  // Only the provider launched for the interactive host needs the native
+  // transport (including hive_fetch). A bare --port is an external client.
+  readonly nativeCallId = 'native-' + randomUUID();
   private readonly scopes = new Map<string, AgentBridgeScope>();
 
   constructor(
@@ -264,6 +268,7 @@ export class ToolExecutorServer {
             res,
             () => this.listTools(undefined, scope, true),
             (request, signal) => this.dispatch(request, scope, true, signal),
+            this.peerTools(scope).length > 0,
           ),
         )
         .catch(() => {
@@ -348,15 +353,16 @@ export class ToolExecutorServer {
   ): BridgeableToolSchema[] {
     // AUDITARIA_WORKFLOW: StructuredOutput is served only to a bridge that
     // names a workflow call with a registered schema — with THAT schema.
-    const schema = callId ? structuredOutputSchemaFor(callId) : undefined;
+    const native = !http && !scope && callId === this.nativeCallId;
+    const schema =
+      callId && !native ? structuredOutputSchemaFor(callId) : undefined;
     const tools = this.getBridgeableTools(scope);
-    const visible =
-      http || scope || callId
-        ? [
-            ...tools.filter((t) => !t.name.startsWith('hive_')),
-            ...(http || scope ? this.peerTools(scope) : []),
-          ]
-        : tools;
+    const visible = native
+      ? tools
+      : [
+          ...tools.filter((t) => !t.name.startsWith('hive_')),
+          ...(http || scope || !callId ? this.peerTools(scope) : []),
+        ];
     return visible.flatMap((t) => {
       if (t.name !== STRUCTURED_OUTPUT_TOOL_NAME) return [t];
       return schema ? [{ ...t, inputSchema: bridgeSchemaFor(schema) }] : [];
@@ -412,14 +418,16 @@ export class ToolExecutorServer {
     signal?: AbortSignal,
   ): Promise<ToolExecuteResponse & { status?: number }> {
     // An unscoped workflow call must not inherit the host's Hive identity.
-    if (!http && !scope && request.callId && request.tool.startsWith('hive_')) {
+    const native = !http && !scope && request.callId === this.nativeCallId;
+    const independent = !scope && (http || !request.callId);
+    if (!native && !independent && !scope && request.tool.startsWith('hive_')) {
       return {
         status: 404,
         isError: true,
         content: 'Hive unavailable for unscoped workflow calls',
       };
     }
-    if ((http || scope) && request.tool.startsWith('hive_')) {
+    if (!native && request.tool.startsWith('hive_')) {
       if (
         !this.peerTools(scope).some((t) => t.name === request.tool) ||
         !this.hive
@@ -442,7 +450,7 @@ export class ToolExecutorServer {
     if (
       !tool ||
       scope?.excluded.has(tool.name) ||
-      (tool.name === STRUCTURED_OUTPUT_TOOL_NAME && !request.callId)
+      (tool.name === STRUCTURED_OUTPUT_TOOL_NAME && (!request.callId || native))
     ) {
       return {
         status: 404,
@@ -455,13 +463,17 @@ export class ToolExecutorServer {
         ? { ...request.params, [CALL_ID_PARAM]: request.callId }
         : request.params;
     const peer =
-      (http || scope) && this.peerTools(scope).length ? this.hive : undefined;
-    peer?.attach?.(request.caller, scope?.hivePeer);
+      (independent || scope) && this.peerTools(scope).length
+        ? this.hive
+        : undefined;
+    // A standalone stdio client often also runs hive-mcp. Only a Hive
+    // call should create a second inbox there. HTTP keeps --hive opt-in.
+    if (http || scope) peer?.attach?.(request.caller, scope?.hivePeer);
     const result = await bridgeContext.run(
       {
         project: scope?.project,
         caller: scope?.caller() ?? request.caller,
-        hiveParent: http && !scope ? request.caller : undefined,
+        hiveParent: independent ? request.caller : undefined,
       },
       () => this.executeTool(tool, params),
     );
