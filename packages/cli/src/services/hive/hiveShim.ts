@@ -25,6 +25,7 @@ import {
   hiveInstanceKey,
   checkPidLock,
   acquirePidLock,
+  releasePidLock,
   getHubInfoPath,
   getHiveHubDir,
   getHubLockPath,
@@ -110,11 +111,18 @@ export function acquireShimInstance(
   baseKey: string,
   maxInstances = 128,
   homedir = os.homedir(),
+  fresh = false,
 ): ShimInstance | undefined {
   for (let n = 1; n <= maxInstances; n++) {
     const key = n === 1 ? baseKey : `${baseKey}_${n}`;
     const inst = shimInstancePaths(key, homedir);
-    if (acquirePidLock(inst.lockPath)) return inst;
+    // A bridge can have many callers in one process. PID locks alone are
+    // reentrant, but two clients must never open one set of queues.
+    if (checkPidLock(inst.lockPath)) continue;
+    if (fresh && fs.existsSync(inst.configPath)) continue;
+    if (!acquirePidLock(inst.lockPath)) continue;
+    if (!fresh || !fs.existsSync(inst.configPath)) return inst;
+    releasePidLock(inst.lockPath);
   }
   return undefined;
 }
@@ -177,6 +185,8 @@ export interface ShimInstanceConfig {
   nodePublicKeyPem?: string;
   nodePrivateKeyPem?: string;
   nickname?: string;
+  /** An automatically enrolled HTTP caller may still choose its first name. */
+  generatedNickname?: boolean;
   selfDescription?: string;
   /** Base invite URL of the joined hive (persisted after hive_connect). */
   url?: string;

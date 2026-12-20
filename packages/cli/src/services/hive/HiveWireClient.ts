@@ -61,6 +61,7 @@ export interface HiveWireClientOptions {
   getCard: () => AgentCard;
   /** Single-use enrollment token; sent only while unenrolled. */
   temporary?: boolean;
+  exactNickname?: boolean;
   inviteToken?: string;
   /**
    * Pinned relay fingerprint. Empty on first join — the client pins whatever
@@ -465,6 +466,7 @@ export class HiveWireClient extends EventEmitter {
       clientChallenge: toB64(clientChallenge),
       card: this.options.getCard(),
       temporary: this.options.temporary,
+      exactNickname: this.options.exactNickname,
       inviteToken: this.options.inviteToken,
     };
     ws.send(JSON.stringify(auth));

@@ -10,7 +10,7 @@
 // processes (bundled from current source, isolated HOME) join a REAL
 // hub at runtime via hive_connect, get distinct identities, exchange a
 // message with wait_for_reply_sec, survive a respawn on persisted
-// credentials, and a same-instance collision falls through to `<key>_2`.
+// credentials, and a busy saved identity never falls through to another inbox.
 //
 // Build a temporary shim so stale production bundles cannot hide regressions.
 
@@ -440,14 +440,16 @@ describe('hive-mcp shim e2e (real hub, real spawns)', () => {
     expect(histA.text).toContain('by bravo');
     expect(histA.text).toContain('note: "freeing for bravo"');
 
-    // --- same-instance collision falls through to a_2 (own identity) ---
+    // Explicit identity collision must never fall through to a different inbox.
     const a2 = spawnShim(homeA, cwdA, ['--instance', 'a']);
-    await a2.initialize();
-    const fellBack = await pollUntil(async () =>
-      a2.stderrLines.some((l) => l.includes('running as "a_2"')),
+    expect(
+      await pollUntil(async () =>
+        a2.stderrLines.some((line) => line.includes('already in use')),
+      ),
+    ).toBe(true);
+    expect(fs.existsSync(shimInstancePaths('a_2', homeA).configPath)).toBe(
+      false,
     );
-    expect(fellBack).toBe(true);
-    a2.kill();
 
     // --- credentials persist: respawn A with no args → auto-rejoin ---
     a.kill();
@@ -629,6 +631,103 @@ describe('hive-mcp shim e2e (real hub, real spawns)', () => {
       holder.kill();
     }
   }, 30_000);
+
+  it('resumes same-folder roles in reverse order with their exact keys and unread mail', async () => {
+    const home = path.join(dir, 'shared-home');
+    const cwd = path.join(dir, 'shared-project');
+    async function start() {
+      const shim = spawnShim(home, cwd, []);
+      await shim.initialize();
+      return shim;
+    }
+    const dev = await start();
+    const ads = await start();
+    const invite = inviteUrl + '#' + PASSPHRASE;
+    const project = 'escargot';
+    const a = { nickname: 'game-development', project, role: 'development' };
+    const b = { nickname: 'game-marketing', project, role: 'marketing' };
+    expect((await dev.call('hive_connect', { invite, ...a })).isError).toBe(
+      false,
+    );
+    expect((await ads.call('hive_connect', { invite, ...b })).isError).toBe(
+      false,
+    );
+    const ids = () =>
+      hub
+        .listRoster()
+        .filter((e) => e.card.project === project)
+        .map((e) => [e.card.nickname, e.card.nodeId])
+        .sort();
+    const before = ids();
+    expect(before).toHaveLength(2);
+    await dev.call('hive_send', { to: b.nickname, body: 'marketing only' });
+    await ads.call('hive_send', { to: a.nickname, body: 'development only' });
+    expect(
+      await pollUntil(
+        async () =>
+          (await dev.call('hive_status')).text.includes('unread: 1') &&
+          (await ads.call('hive_status')).text.includes('unread: 1'),
+      ),
+    ).toBe(true);
+    await dev.closeInput();
+    await ads.closeInput();
+    const marketing = await start();
+    const status = (await marketing.call('hive_status')).text;
+    expect(status).toContain('No identity selected');
+    expect(status).toContain(a.nickname);
+    expect(status).toContain(b.nickname);
+    expect(status).not.toContain(PASSPHRASE);
+    expect(status).not.toContain('marketing only');
+    expect((await marketing.call('hive_check')).isError).toBe(true);
+    expect(
+      (await marketing.call('hive_resume', { nickname: 'unknown' })).isError,
+    ).toBe(true);
+    expect(
+      (await marketing.call('hive_resume', { instance: '../../bridge_secret' }))
+        .isError,
+    ).toBe(true);
+    expect(
+      (await marketing.call('hive_join_local', { ...a, role: 'marketing' }))
+        .isError,
+    ).toBe(true);
+    expect((await marketing.call('hive_check')).text).not.toContain(
+      'development only',
+    );
+    const resumed = await marketing.call('hive_resume', {
+      nickname: b.nickname,
+    });
+    expect(resumed.text).toContain('You are "game-marketing"');
+    expect(resumed.text).toMatch(/--watch --instance p_\S+_2/);
+    const development = await start();
+    expect((await development.call('hive_join_local', b)).text).toContain(
+      'already in use',
+    );
+    expect((await development.call('hive_join_local', a)).isError).toBe(false);
+    expect((await development.call('hive_join_local', b)).isError).toBe(true);
+    const mail = (await marketing.call('hive_check')).text;
+    expect(mail).toContain('marketing only');
+    expect(mail).not.toContain('development only');
+    expect((await development.call('hive_check')).text).toContain(
+      'development only',
+    );
+    expect(ids()).toEqual(before);
+    const original = hub
+      .listRoster()
+      .find((e) => e.card.nickname === a.nickname)!.card.nodeId;
+    expect(
+      (await development.call('hive_describe', { nickname: 'legacy-name' }))
+        .isError,
+    ).toBe(false);
+    await development.call('hive_leave');
+    const legacy = await development.call('hive_resume', {
+      nickname: 'legacy-name',
+    });
+    expect(legacy.text).toContain(original);
+    expect((await development.call('hive_describe', a)).isError).toBe(false);
+    expect(ids()).toEqual(before);
+    await development.closeInput();
+    await marketing.closeInput();
+  }, 120_000);
 
   it('hive_join_local replaces stale shim credentials with the local Auditaria connection', async () => {
     const home = path.join(dir, 'homeL');

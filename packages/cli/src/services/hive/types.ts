@@ -199,6 +199,8 @@ export interface HelloMsg {
 
 /** Client → hub. Proves passphrase possession + node key possession. */
 export interface AuthMsg {
+  /** Reject a name conflict without enrolling or renaming the caller. */
+  exactNickname?: boolean;
   t: 'auth';
   v: number;
   /** GCM-sealed hub challenge under the passphrase-derived auth key. */

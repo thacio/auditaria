@@ -11,14 +11,12 @@
 // hive as first-class peers. Bundled to bundle/hive-mcp.js (like
 // mcp-bridge.js).
 //
-// Every shim process claims its OWN per-instance identity, nickname,
-// credentials and durable inbox (~/.auditaria/hive/shim/<key>, keyed on the
-// working directory like Auditaria peers) — several foreign agents can be
-// distinct hive peers at once, and a second concurrent session in the same
-// directory transparently becomes `<key>_2` instead of fighting the first
-// one for the hub connection.
+// Untargeted clients select a saved profile before opening an inbox.
+// --instance or --nickname pins a dedicated launch. Only a new identity
+// can receive an unused slot. A busy profile is never substituted.
 //
 // Tools exposed:
+//   hive_resume               reopen a saved profile and its queues
 //   hive_connect              join/re-join with an invite line (runtime; persisted)
 //   hive_status               roster + own identity + connection state
 //   hive_send                 send/broadcast; optional wait_for_reply_sec
@@ -68,6 +66,7 @@ import {
   acquireShimInstance,
   acquireWorkerInstance,
   legacyShimNotice,
+  formatDiscovery,
   peekJsonlPending,
   shimInstanceHolder,
   shimInstanceKey,
@@ -75,6 +74,15 @@ import {
   type ShimInstance,
 } from '../services/hive/hiveShim.js';
 import type { InboxEntry } from '../services/hive/types.js';
+import {
+  claimProfile,
+  profileStatus,
+  selectProfile,
+} from '../services/hive/hiveProfiles.js';
+import {
+  HIVE_PEER_GUIDE,
+  HIVE_CAPABILITIES_GUIDE,
+} from '../../../core/src/tools/hive-instructions.js';
 import { createHivePeer, hivePeerTools } from '../services/hive/hivePeer.js';
 /** Message kinds accepted for display (peer-controlled → validate). */
 const VALID_MSG_KINDS = new Set<string>([
@@ -258,9 +266,20 @@ async function main(): Promise<void> {
   const legacyNote = legacyShimNotice();
   if (legacyNote) process.stderr.write(`${legacyNote}\n`);
 
+  const pinned = !!(
+    args.instance?.trim() || process.env['AUDITARIA_HIVE_INSTANCE']?.trim()
+  );
+  const selector = { nickname: args.nickname };
+  const selectedKey =
+    args.watch || args.oneShotCheck
+      ? pinned
+        ? shimInstanceKey(args.instance)
+        : selectProfile(selector, true)?.key
+      : undefined;
+
   // ---------------- watcher mode (blocks; exits on mail) ----------------
   if (args.watch) {
-    await runWatch(args.instance, args.loop); // never returns
+    await runWatch(selectedKey, args.loop); // never returns
   }
 
   // ---------------- one-shot --check beside a LIVE shim ----------------
@@ -268,7 +287,7 @@ async function main(): Promise<void> {
   // second connection with the same nodeId would displace it at the hub.
   // Peek its durable inbox read-only instead (undrained == unread).
   if (args.oneShotCheck) {
-    const baseKey = shimInstanceKey(args.instance);
+    const baseKey = selectedKey!;
     const holder = shimInstanceHolder(baseKey);
     if (holder && holder !== process.pid) {
       const paths = shimInstancePaths(baseKey);
@@ -278,23 +297,35 @@ async function main(): Promise<void> {
     }
   }
 
-  // ---------------- claim a per-instance identity ----------------
-  const baseKey = shimInstanceKey(args.instance);
-  const inst: ShimInstance | undefined = args.temporary
-    ? acquireWorkerInstance()
-    : acquireShimInstance(baseKey);
-  if (!inst) {
-    process.stderr.write(
-      `hive-mcp: could not claim a hive instance for "${baseKey}" (all slots locked by live processes)\n`,
-    );
-    process.exit(1);
+  // An unnamed stdio client has no stable session ID. Wait for the first
+  // join/resume before opening private state, even when a local relay is up.
+  let peer: ReturnType<typeof createHivePeer> | undefined;
+  let inst: ShimInstance | undefined;
+  function open(slot: ShimInstance | undefined, deferConnect = false) {
+    if (!slot)
+      throw new Error(
+        'Hive instance already in use. Close the previous session before resuming it.',
+      );
+    try {
+      const created = createHivePeer(slot, { ...args, deferConnect });
+      inst = slot;
+      return created;
+    } catch (error) {
+      releasePidLock(slot.lockPath);
+      slot.cleanup?.();
+      throw error;
+    }
   }
-  if (!args.temporary && inst.key !== baseKey) {
-    process.stderr.write(
-      `hive-mcp: instance "${baseKey}" is held by another live session — running as "${inst.key}" (own identity + inbox)\n`,
+  if (args.temporary) peer = open(acquireWorkerInstance());
+  else if (pinned || selectedKey)
+    peer = open(
+      acquireShimInstance(selectedKey ?? shimInstanceKey(args.instance), 1),
     );
-  }
+  else if (args.nickname || args.url)
+    peer = open(claimProfile(selector, false));
+
   process.on('exit', () => {
+    if (!inst) return;
     releasePidLock(inst.lockPath);
     inst.cleanup?.();
   });
@@ -302,13 +333,12 @@ async function main(): Promise<void> {
     process.on(sig, () => process.exit(0));
   }
 
-  const peer = createHivePeer(inst, args);
   process.stdin.once('end', () => {
-    peer.dispose();
+    peer?.dispose();
     process.exit(0);
   });
   if (args.oneShotCheck) {
-    if (!peer.state()) {
+    if (!peer?.state()) {
       process.stdout.write('HIVE: not joined\n');
       process.exit(0);
     }
@@ -322,27 +352,59 @@ async function main(): Promise<void> {
   }
   const server = new Server(
     { name: 'auditaria-hive', version: '1.2.0' },
-    { capabilities: { tools: {} }, instructions: peer.instructions },
+    {
+      capabilities: { tools: {} },
+      instructions:
+        peer?.instructions ??
+        HIVE_PEER_GUIDE +
+          '\nCheck hive_status for saved profiles. Use the exact --watch command returned after selecting your identity.\n' +
+          HIVE_CAPABILITIES_GUIDE,
+    },
   );
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
     tools: hivePeerTools,
   }));
   server.setRequestHandler(CallToolRequestSchema, async ({ params }, extra) => {
-    const result = await peer.call(
-      params.name,
-      params.arguments ?? {},
-      extra.signal,
-    );
-    return {
-      content: [{ type: 'text', text: result.content }],
-      isError: result.isError,
-    };
+    const reply = (content: string, isError = false) => ({
+      content: [{ type: 'text' as const, text: content }],
+      isError,
+    });
+    const name = params.name;
+    const input = params.arguments ?? {};
+    try {
+      if (!peer) {
+        if (name === 'hive_discover') return reply(formatDiscovery());
+        if (!['hive_resume', 'hive_join_local', 'hive_connect'].includes(name))
+          return reply(profileStatus(), name !== 'hive_status');
+        peer = open(claimProfile(input, name === 'hive_resume'), true);
+      }
+      const current = peer;
+      const result = await current.call(name, input, extra.signal);
+      if (
+        name === 'hive_leave' &&
+        !result.isError &&
+        !pinned &&
+        !args.temporary &&
+        !args.nickname &&
+        !args.url
+      ) {
+        current.dispose();
+        peer = undefined;
+        inst = undefined;
+      }
+      return reply(result.content, result.isError);
+    } catch (error) {
+      return reply(
+        error instanceof Error ? error.message : String(error),
+        true,
+      );
+    }
   });
 
   const transport = new StdioServerTransport();
   await server.connect(transport);
   process.stderr.write(
-    `hive-mcp: connected stdio; instance "${inst.key}"; hive client state=${peer.state() ?? 'not joined'}\n`,
+    `hive-mcp: connected stdio; instance "${inst?.key ?? 'unselected'}"; hive client state=${peer?.state() ?? 'not joined'}\n`,
   );
 }
 

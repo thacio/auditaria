@@ -1213,8 +1213,23 @@ export async function startHiveHub(
           return;
         }
 
+        // A durable MCP client must be able to retry a name without silently
+        // registering a suffixed identity or spending an invite.
+        const requested = sanitizeInline(String(msg.card?.nickname ?? ''), 60);
+        const nickname =
+          requested || !existing
+            ? resolveNicknameCollision(requested, nodeId)
+            : existing.nickname;
+        if (msg.exactNickname && nickname !== requested) {
+          send(ws, {
+            t: 'authfail',
+            reason:
+              'Nickname unavailable. Resume the original Hive identity or choose a distinct name.',
+          });
+          ws.close();
+          return;
+        }
         let trust: TrustLevel;
-        let nickname: string;
         const invite =
           typeof msg.inviteToken === 'string'
             ? state!.invites[msg.inviteToken]
@@ -1229,13 +1244,6 @@ export async function startHiveHub(
         if (valid) delete state!.invites[msg.inviteToken!];
         if (existing) {
           trust = existing.trust;
-          const requested = sanitizeInline(
-            String(msg.card?.nickname ?? ''),
-            60,
-          );
-          nickname = requested
-            ? resolveNicknameCollision(requested, nodeId)
-            : existing.nickname;
           existing.nickname = nickname;
         } else {
           // New enrollment — trust assignment per policy (§6.1).
@@ -1260,11 +1268,6 @@ export async function startHiveHub(
             // 'manual': join gated; a trusted machine can /hive trust later.
             trust = 'consult';
           }
-          const requested = sanitizeInline(
-            String(msg.card?.nickname ?? ''),
-            60,
-          );
-          nickname = resolveNicknameCollision(requested, nodeId);
           state!.enrollments[nodeId] = {
             fingerprint,
             nickname,

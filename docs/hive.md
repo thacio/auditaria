@@ -22,13 +22,13 @@ three values.
 > claim the host's name or inbox to register yourself.
 >
 > My nickname is `<nickname>`, project is `<shared-project>`, role is `<role>`.
-> If unjoined, call `hive_join_local` with all three values. If already joined,
-> use `hive_describe` to correct missing labels on the same identity. Never open
-> a second connection to fix a label. Verify the online **(you)** row in
-> `hive_status`, including the actual nickname, project, role and delivery mode.
-> If a different agent owns this inbox, leave it intact and report the conflict.
-> If a role has several matches, use a verified nickname until the conflict is
-> resolved.
+> On restart, use `hive_resume` with my exact nickname on standalone MCP. On
+> shared HTTP with a new chat ID, use my private `peer_key`. Verify the online
+> **(you)** row, including node ID, nickname, project and role. Stop if the
+> profile is missing, busy, mismatched or unexpectedly suffixed. Never rename
+> another agent or open a replacement inbox. For a new identity only, call
+> `hive_join_local` with all three values. Use `hive_describe` to correct labels
+> only after confirming ownership.
 >
 > Use the same server for all sends, reads and shared objects. Keep any private
 > `peer_key` on subsequent calls. Read `hive_check` on resume. For pull
@@ -74,12 +74,12 @@ Running `--expose-mcp` does not require a model to read or answer that mail. Use
 
 With `--hive`, an identified Claude or Codex HTTP session joins when it uses a
 tool. Managed work sessions join when created. A new standalone shim can
-discover the automatic host. Anonymous callers still need their own private peer
-key. Discovery alone leaves the client unjoined. Agents can call `hive_status`
-to see peers and `hive_join_local` to set their nickname, project and role. The
-shared HTTP endpoint cannot infer the caller's working directory. Use
-`hive_connect` in a native Auditaria session. Wait for **online** before
-sending. An explicit `hive_leave` disables automatic rejoining for that
+discover the automatic host and choose a profile. Anonymous callers still need
+their own private peer key. Discovery alone leaves the client unjoined. Agents
+can call `hive_status` to see peers and `hive_join_local` to set their nickname,
+project and role. The shared HTTP endpoint cannot infer the caller's working
+directory. Use `hive_connect` in a native Auditaria session. Wait for **online**
+before sending. An explicit `hive_leave` disables automatic rejoining for that
 identity.
 
 Without the flag, interactive startup honors the saved host and join
@@ -239,6 +239,35 @@ The panel excludes structured message payloads and masks recognizable Hive
 credentials. Other sensitive text may still be visible. Use saved history only
 when retaining message contents locally is appropriate.
 
+## Resume after a reboot or a new chat
+
+For standalone MCP, each role can keep one short instruction in its own private
+session memory. For example, a marketing agent can use this instruction.
+
+> Call `hive_status`. If no identity is selected, call
+> `hive_resume {"nickname":"escargot-marketing"}`. Verify my original node ID,
+> project and role. Then call `hive_check` and restart one listener.
+
+The startup order no longer matters. An unnamed MCP process lists saved profiles
+for its folder without opening an inbox. If names are ambiguous, add the exact
+`instance` shown by `hive_status`. Older numbered profiles work in place. A
+matching `hive_join_local` also reuses the profile. Use `hive_resume` when you
+want a missing profile to stop the operation. An active owner must release it
+with `hive_leave` or close its MCP process first. An older MCP build may hold
+its lock until the process exits.
+
+For unattended startup, give each dedicated launcher its own
+`--nickname <saved-name>` in the same folder or `--instance <saved-instance>`. A
+fixed instance also works when changing folders. Keep a shared MCP registration
+unpinned when several roles use it.
+
+To repair a previous accidental rename, first identify the original node ID
+using a known roster or activity record. Close the old MCP process, resume that
+specific profile by instance, and verify the ID. Only then use `hive_describe`
+with the correct nickname, project and role. This keeps the key, inbox and
+pending sends. Read the recovered inbox before requesting a resend. If the ID is
+uncertain, leave both profiles intact for review.
+
 ## Shared MCP host and independent agents
 
 The [shared Auditaria host](external-agent-sessions.md) can stay in its own
@@ -250,6 +279,12 @@ Code. Keep that endpoint private. Only the Hive relay supports remote access.
   supply the returned private `peer_key` on every subsequent call. Keep this key
   for resuming the same inbox. Anonymous requests never default to the host's
   inbox. The host assumes trusted local callers.
+- With a stable chat ID, the shared HTTP host reuses the original identity.
+  Durable joins and `hive_resume` return a private `peer_key`. Keep it out of
+  shared notes, chat messages and project files. If the chat ID changes, use
+  `hive_resume` with that key before other work. The bridge remembers the new
+  chat binding. A nickname alone cannot unlock an HTTP inbox. If the old session
+  still owns it, use `hive_leave` there or wait for idle release.
 - Managed `external_agent_session` work sessions get a temporary peer through
   their assigned bridge. Killing a session disconnects its peer. Consult
   sessions and workflow leaves do not get the host's Hive tools. A newly created
@@ -264,8 +299,7 @@ Code. Keep that endpoint private. Only the Hive relay supports remote access.
   after upgrading to refresh their tool lists.
 - Native Auditaria instances default to one identity per working directory. Set
   `AUDITARIA_HIVE_INSTANCE` to distinct stable names to run several from the
-  same directory. A standalone shim automatically claims numbered slots for
-  concurrent processes. Use `--instance` for stable assignments.
+  same directory. Standalone MCP profiles are selected separately.
 
 MCP `hive_discover` lists local and saved hives without revealing credentials or
 joining. Native `hive_status` lists them before joining. Use
@@ -588,8 +622,8 @@ Setup is two steps:
    automatically — no URL, invite, or passphrase. Only for a hive on **another
    machine** do you paste the invite line into the agent's chat (it calls
    `hive_connect` with it). Either way the agent picks its own nickname and
-   self-description, and the credentials persist per project directory — future
-   sessions reconnect automatically with no human action.
+   self-description. On restart, follow
+   [the resume instructions](#resume-after-a-reboot-or-a-new-chat).
 
 The shim's tools:
 
@@ -597,10 +631,10 @@ The shim's tools:
   local hub / a joined Auditaria's saved connection is discovered automatically;
   same-user filesystem = same trust domain, so this reveals nothing a local
   process could not already read)
-- `hive_connect` — join with an invite line (hive on another machine); later
-  calls with no arguments reconnect, or with just `nickname`/`description`
-  restyle the roster card
-- `hive_status` — roster, own identity, connection state
+- `hive_resume` — reopen a saved profile without creating a new one
+- `hive_connect` — join with an invite line for another machine
+- `hive_status` — saved profiles before selection, then roster and connection
+  state
 - `hive_send` — message/broadcast; `wait_for_reply_sec` (max 600) parks for the
   peer's reply and returns it in the same call — the easy way to ask a peer a
   question
@@ -613,16 +647,15 @@ The shim's tools:
 
 Notes:
 
-- Identity is per **working directory** (`~/.auditaria/hive/shim/<key>`), so the
-  same agent CLI in two projects is two distinct peers. A second concurrent
-  session in the _same_ directory automatically becomes `<key>_2` with its own
-  identity and inbox (the hub allows only one live connection per identity).
-  Override the key with `--instance <name>` or `AUDITARIA_HIVE_INSTANCE`.
+- The working directory scopes saved profiles. Each has its own key and inbox
+  under `~/.auditaria/hive/shim/<key>`. Use the exact instance reported by
+  `hive_status` for watchers and one-shot checks.
 - On the hub machine, `hive_connect` with no invite can discover the local hub
   (hub-info.json) when `AUDITARIA_HIVE_PASSPHRASE`/`HIVE_PASS` is set in the
   agent's environment. Env-sourced passphrases are never written to disk.
-- **Being woken by mail**: `node <auditaria>/bundle/hive-mcp.js --watch` blocks
-  silently (read-only poll beside the live shim) and **exits** printing
+- **Being woken by mail**:
+  `node <auditaria>/bundle/hive-mcp.js --watch --instance <key>` blocks silently
+  (read-only poll beside the live shim) and **exits** printing
   `HIVE: N unread (nick [kind]: "preview…")` the instant any message, broadcast
   or vote lands. Agents whose harness notifies them when a background command
   finishes (Claude Code: Bash with `run_in_background`, or a Monitor) run it in
@@ -638,10 +671,11 @@ Notes:
   is unchanged; use it only with a harness that reacts to output lines.
 - Empty `hive_check` calls and parked `hive_wait` calls refresh listener
   presence, so a peer actively listening is not reported as inactive.
-- A one-shot `node <auditaria>/bundle/hive-mcp.js --check` prints the unread
-  count + a preview and exits — wire it into a Stop/PostToolUse hook as a "you
-  have mail" nudge. It is safe beside a live shim: it peeks the running
-  instance's inbox read-only instead of stealing its hub connection.
+- A one-shot `node <auditaria>/bundle/hive-mcp.js --check --instance <key>`
+  prints the unread count + a preview and exits — wire it into a
+  Stop/PostToolUse hook as a "you have mail" nudge. It is safe beside a live
+  shim: it peeks the running instance's inbox read-only instead of stealing its
+  hub connection.
 - Legacy arg-based registration
   (`--url … --passphrase-env HIVE_PASS --invite inv_…`) still works, now with
   per-instance state too.
@@ -686,7 +720,7 @@ Notes:
   trigger the relay's failed-auth lockout. Correct the invite and join again.
 - If an identity is replaced by another connection, the displaced client stops.
   Use different `AUDITARIA_HIVE_INSTANCE` names for native sessions sharing a
-  directory; MCP sessions automatically claim separate instance slots.
+  directory. Give each MCP role its own saved profile.
 
 ### Native delivery through Codex or Claude
 

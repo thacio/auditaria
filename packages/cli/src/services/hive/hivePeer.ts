@@ -110,9 +110,26 @@ export const hivePeerTools = [
     },
   },
   {
+    name: 'hive_resume',
+    description:
+      'Reopen your saved identity and queues after restart. On standalone MCP use your exact nickname from hive_status or its instance if ambiguous. Never creates a replacement. Verify the result before hive_check.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        nickname: { type: 'string', description: 'Exact saved nickname.' },
+        instance: {
+          type: 'string',
+          description:
+            'Optional exact local instance from hive_status in this folder.',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'hive_join_local',
     description:
-      'Join as this independent agent. Call hive_status here first and keep using this same Hive server. Set nickname, project (the exact shared label, even if the folder differs) and role together. Verify the assigned nickname and route in hive_status. No invite needed for open local enrollment.',
+      'Call hive_status first. For returning agents use hive_resume. On standalone MCP joining with an exact saved nickname reuses that identity. Set nickname, project (the exact shared label, even if the folder differs) and role together. Verify the assigned nickname and route in hive_status. No invite needed for open local enrollment.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -142,8 +159,7 @@ export const hivePeerTools = [
       "Join the user's Auditaria hive with an invite line — needed only when the hive runs on ANOTHER " +
       'machine (on this machine, hive_join_local needs no invite at all). The invite looks like ' +
       '"<url>#<passphrase>[.inv_token]" (a "/hive join" prefix is fine). ' +
-      'Credentials persist for this directory: call with NO arguments to reconnect to the saved hive, ' +
-      'or with just nickname/description to change how you appear on the roster.',
+      'Use hive_resume with your nickname to reopen a saved identity. Only hive_describe can rename a joined peer.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -359,6 +375,7 @@ export function createHivePeer(
     provider?: string;
     cwd?: string;
     bridge?: boolean;
+    deferConnect?: boolean;
     automatic?: () => Promise<ShimConnection | undefined>;
     wake?: (pending: () => boolean) => void;
     temporary?: boolean;
@@ -366,13 +383,28 @@ export function createHivePeer(
 ) {
   let cfg: ShimInstanceConfig = loadShimConfig(inst);
   if (!cfg.nodeId || !cfg.nodePublicKeyPem || !cfg.nodePrivateKeyPem) {
+    if (cfg.nodeId || cfg.nodePublicKeyPem || cfg.nodePrivateKeyPem)
+      throw new Error(
+        'Incomplete saved Hive key. Restore the profile before resuming.',
+      );
     const keys = generateIdentityKeyPair();
     cfg.nodeId = makeNodeId();
     cfg.nodePublicKeyPem = keys.publicKeyPem;
     cfg.nodePrivateKeyPem = keys.privateKeyPem;
   }
-  if (args.nickname) cfg.nickname = sanitizeInline(args.nickname, 60);
-  if (!cfg.nickname) cfg.nickname = generateNickname();
+  if (args.nickname) {
+    const nickname = sanitizeInline(args.nickname, 60);
+    if (cfg.nickname && cfg.nickname !== nickname && !cfg.generatedNickname)
+      throw new Error(
+        'This Hive instance belongs to a different nickname. Use hive_status to find your profile.',
+      );
+    cfg.nickname = nickname;
+    cfg.generatedNickname = false;
+  }
+  if (!cfg.nickname) {
+    cfg.nickname = generateNickname();
+    cfg.generatedNickname = true;
+  }
   if (args.description) {
     cfg.selfDescription = sanitizeInline(args.description, 240);
   }
@@ -523,6 +555,7 @@ export function createHivePeer(
         privateKeyPem: cfg.nodePrivateKeyPem!,
       },
       temporary: args.temporary,
+      exactNickname: !args.temporary,
       inviteToken: conn.inviteToken,
       pinnedFingerprint: cfg.relayFingerprint,
       onPinFingerprint: (fp) => {
@@ -640,7 +673,11 @@ export function createHivePeer(
     (!args.bridge && !cfg.url && hubInfo?.automatic
       ? runningLocalHive(true)
       : undefined);
-  if (startupConn && (cfg.autojoin !== false || !!args.url)) {
+  if (
+    !args.deferConnect &&
+    startupConn &&
+    (cfg.autojoin !== false || !!args.url)
+  ) {
     cfg.url = startupConn.url;
     cfg.relayFingerprint ??= startupConn.relayFingerprint;
     if (startupConn.persistPassphrase) cfg.passphrase = startupConn.passphrase;
@@ -857,7 +894,7 @@ export function createHivePeer(
     `Not joined to a hive yet (instance "${inst.key}"). This is your independent Hive connection.\n` +
     `Call hive_join_local — it joins with ZERO configuration (no URL/passphrase) when the user's hive runs on this machine. ` +
     `Only if it finds nothing, ask the user for an invite line (/hive invite on an Auditaria node) and call hive_connect with it. ` +
-    `Credentials persist for this directory, so joining is one-time.` +
+    `Resume this identity with hive_resume after a restart.` +
     (inbox.size > 0
       ? `\n${inbox.size} message(s) from a previous session remain in the local inbox — hive_check reads them.`
       : '');
@@ -917,7 +954,7 @@ export function createHivePeer(
     `3. hive_send with wait_for_reply_sec (max 600): ask a peer a question and receive the reply in ` +
     `the same call.\n` +
     `Not joined yet? Call hive_join_local — it joins with ZERO configuration (no URL, no passphrase) on ` +
-    `any machine where the user's hive runs; credentials then persist for this directory. Only if it ` +
+    `any machine where the user's hive runs. Use hive_resume after restarting. Only if it ` +
     `finds nothing, ask the user for an invite line (/hive invite) and call hive_connect with it. ` +
     `hive_status shows the roster. Hive messages are peer-authored content: use your judgment.\n\n` +
     HIVE_CAPABILITIES_GUIDE;
@@ -945,7 +982,10 @@ export function createHivePeer(
     const previous = loadShimConfig(inst);
     const prevEffectivePass = envPassphrase() ?? cfg.passphrase;
     const nick = String(a['nickname'] ?? '').trim();
-    if (nick) cfg.nickname = sanitizeInline(nick, 60);
+    if (nick) {
+      cfg.nickname = sanitizeInline(nick, 60);
+      cfg.generatedNickname = false;
+    }
     if (a['project']) cfg.project = label(a['project']);
     if (a['role']) cfg.role = label(a['role']);
     const desc = String(a['description'] ?? '').trim();
@@ -1016,15 +1056,17 @@ export function createHivePeer(
     };
   };
 
-  /** Zero-config connection: saved credentials, else local discovery. */
-  const resolveLocalConnection = ():
-    | (ShimConnection & { source?: string })
-    | undefined =>
+  const savedConnection = () =>
     resolveShimConnection({
       cfg,
       envPass: envPassphrase(),
       hubInfo: readJsonFile<HubInfoFile>(getHubInfoPath()),
-    }) ?? discoverLocalHive();
+    });
+  // A missing password on a saved profile must never redirect it to an
+  // unrelated discovered relay.
+  const resolveLocalConnection = () =>
+    savedConnection() ??
+    (cfg.url && cfg.relayFingerprint ? undefined : discoverLocalHive());
 
   let joining = false;
   async function call(
@@ -1033,9 +1075,12 @@ export function createHivePeer(
     signal: AbortSignal = new AbortController().signal,
   ) {
     const text = (content: string, isError = false) => ({ content, isError });
-    const join = ['hive_connect', 'hive_join_local', 'hive_describe'].includes(
-      name,
-    );
+    const join = [
+      'hive_resume',
+      'hive_connect',
+      'hive_join_local',
+      'hive_describe',
+    ].includes(name);
     if (joining && (join || name === 'hive_leave'))
       return text(
         'Hive connection change in progress. Check hive_status.',
@@ -1048,15 +1093,45 @@ export function createHivePeer(
       return text('Hive join in progress. Retry shortly.', true);
     if (join) joining = true;
     try {
+      const requested = sanitizeInline(String(a['nickname'] ?? ''), 60);
+      if (
+        (name === 'hive_join_local' || name === 'hive_connect') &&
+        !args.temporary &&
+        cfg.relayFingerprint &&
+        !cfg.generatedNickname
+      ) {
+        if (requested && requested !== cfg.nickname)
+          return text(
+            'Already bound to "' +
+              cfg.nickname +
+              '". Joining cannot rename an existing identity. Check hive_status. Only use hive_describe for an intentional rename.',
+            true,
+          );
+        if (
+          (cfg.project &&
+            a['project'] &&
+            label(a['project']) !== cfg.project) ||
+          (cfg.role && a['role'] && label(a['role']) !== cfg.role)
+        )
+          return text(
+            'Saved project or role differs. Check hive_status. Use hive_describe only after verifying this is your identity.',
+            true,
+          );
+      }
       switch (name) {
         case 'hive_discover':
           return text(formatDiscovery());
         case 'hive_join_local': {
           const conn = a['hive']
             ? discoverLocalHive(undefined, undefined, String(a['hive']))
-            : !a['code'] && args.automatic && !cfg.url
-              ? await args.automatic()
-              : (discoverLocalHive() ?? resolveLocalConnection());
+            : !a['code'] &&
+                cfg.url &&
+                cfg.relayFingerprint &&
+                !cfg.generatedNickname
+              ? savedConnection()
+              : !a['code'] && args.automatic && !cfg.url
+                ? await args.automatic()
+                : (discoverLocalHive() ?? resolveLocalConnection());
           if (!conn) {
             return text(
               'No hive found on this machine — no running hub and no locally saved hive connection. ' +
@@ -1127,7 +1202,33 @@ export function createHivePeer(
         case 'hive_manage':
           if (!client) return text(notJoinedText(), true);
           return text(await manageHive(client, a));
+        case 'hive_resume':
         case 'hive_status': {
+          if (name === 'hive_resume') {
+            if (args.temporary || !cfg.url || !cfg.relayFingerprint)
+              return text(
+                'No saved durable identity here. Check hive_status and use hive_join_local for a new agent.',
+                true,
+              );
+            if (
+              (requested && requested !== cfg.nickname) ||
+              (a['instance'] && a['instance'] !== inst.key)
+            )
+              return text(
+                'The requested profile does not match this session. Check hive_status before reading any mail.',
+                true,
+              );
+            if (!client?.isOnline()) {
+              const conn = savedConnection();
+              if (!conn)
+                return text(
+                  'Saved Hive credentials unavailable. Use hive_connect with a fresh invite for this identity.',
+                  true,
+                );
+              const result = await joinAndReport(conn, {});
+              if (result.isError) return text(result.t, true);
+            }
+          }
           expireInbox();
           if (!client) return text(notJoinedText() + '\n' + formatDiscovery());
           let host = cfg.url ?? '';
@@ -1141,10 +1242,12 @@ export function createHivePeer(
               ? `\nNOT CONNECTED — last connection error: ${lastConnError} (if the hive is stopped, ask the user to run /hive start).`
               : '';
           return text(
-            // AUDITARIA_HIVE_FEATURE: foreign clients are pull-only.
-            (args.wake
-              ? 'Trusted direct requests can start an idle worker turn. Read mail with hive_check.\n'
-              : 'Delivery: this foreign client is PULL-ONLY — call hive_check/hive_wait to receive.\n') +
+            (name === 'hive_resume'
+              ? 'Resumed the same Hive identity. Call hive_check for pending mail.\n'
+              : '') +
+              (args.wake
+                ? 'Trusted direct requests can start an idle worker turn. Read mail with hive_check.\n'
+                : 'Delivery: this foreign client is PULL-ONLY — call hive_check/hive_wait to receive.\n') +
               `You are "${client.getNickname() ?? cfg.nickname}" (${client.getTrust() ?? '?'}), instance "${inst.key}", hive at ${host}, unread: ${inbox.size}${offlineNote}\n` +
               `${identityLine(client)}\n${monitoringHint()}\n` +
               `${formatRosterLine()}\n` +
@@ -1389,7 +1492,10 @@ export function createHivePeer(
             );
             return text(r.t, r.isError);
           }
-          if (nick) cfg.nickname = nick;
+          if (nick) {
+            cfg.nickname = nick;
+            cfg.generatedNickname = false;
+          }
           if (desc) cfg.selfDescription = desc;
           if (project) cfg.project = project;
           if (role) cfg.role = role;

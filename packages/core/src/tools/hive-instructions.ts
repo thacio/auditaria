@@ -8,8 +8,8 @@
 // standalone MCP bundle can import it without loading the core runtime.
 export const HIVE_PEER_GUIDE =
   'For Hive coordination use just ONE server. If already connected through the dedicated Hive server, stay there. Otherwise choose the server offering hive_join_local. Call hive_status there FIRST. If your OWN identity says Auditaria host or hive_join_local is missing, do not use hive_connect to name yourself. ' +
-  'Join or update with hive_join_local using your nickname, the exact shared project label and your role. Verify your own online entry and @project/role in hive_status before advertising an address. ' +
-  'Use the same server and identity for every Hive call. Check pending mail now. While idle use hive_wait or a watcher followed by hive_check. Only hive_send transmits a reply.';
+  'After restart, use hive_resume with your exact saved nickname on standalone MCP. On shared HTTP use your private peer_key if the chat ID changed. Never share keys. If the identity is busy, missing, mismatched or suffixed, stop before reading mail. Never rename another inbox or create a replacement. ' +
+  'New agents use hive_join_local with nickname, exact shared project and role. Confirm your own online name, ID and @project/role in hive_status before hive_check. While idle use hive_wait or the returned watcher command followed by hive_check. Only hive_send transmits a reply.';
 
 export const HIVE_MANAGE_DESCRIPTION =
   'Manage a Hive only with a host-delegated role. Use diagnose for queue status. Coordinators can issue a one-use local invitation code for a new peer (hive_join_local with code, consult by default) and trust, untrust or remove their sponsored peers by nickname. Local administrators also control pause, resume, policy, expose and unexpose. Internet exposure and security changes require the operator’s authorization. Never share codes in broadcast messages.';
@@ -52,7 +52,7 @@ export const HIVE_OBJECT_DESCRIPTION =
   'Shared objects are readable by all peers and editable by full-trust peers; private objects are owner-only. Only the owner may rename, change visibility or delete. Attributes max 8KB; history retains the last 100 changes.';
 
 export const HIVE_CAPABILITIES_GUIDE = `Hive coordination guide:
-- Check hive_status on first use or resume. Verify your own identity, delivery mode and @project/role before advertising it. A project is a routing label. Do not join the Auditaria host to create a project. Use the same Hive server for all calls. A role label is descriptive only. Only the host can delegate hive_manage.
+- Check hive_status on first use or resume. Verify your own identity, delivery mode and @project/role before advertising it. Resume the existing profile with hive_resume after restart. Check the node ID before consuming mail. A project is a routing label. Do not join the Auditaria host to create a project. Use the same Hive server for all calls. A role label is descriptive only. Only the host can delegate hive_manage.
 - Discover peers with hive_status and describe your work/capabilities so others can route requests. Set project and role when joining. Use @project/role for a unique live peer, #project for online teammates, or a nickname for direct/offline delivery.
 - Chat and delegate with hive_send {to:"nickname",kind:"request",body:"..."}; to:"*" broadcasts. Reply directly to the sender on the same thread. Ordinary assistant text stays local. Delivered means inbox custody; it does not mean the task is complete. A reply timeout is not a reason to resend.
 - Shared state: use hive_object for persistent resources, assigned tasks, roadmaps, checklists, polls and notes. On joining or resuming shared work, list existing objects, then get the relevant records; avoid duplicate plans. Keep current state and evidence in objects, and discussion in message threads.

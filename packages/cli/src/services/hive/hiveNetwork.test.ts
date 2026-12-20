@@ -440,6 +440,68 @@ it('gives metadata-free callers independent return keys and never guesses an inb
   );
 });
 
+it('resumes a durable HTTP inbox across chat IDs only with the private key and never displaces a live owner', async () => {
+  const previous = client(randomUUID());
+  const next = client(randomUUID());
+  const sender = client(randomUUID());
+  const join = await previous('hive_join_local', {
+    nickname: 'old-role',
+    project: 'shared',
+    role: 'lead',
+  });
+  const key = /peer_key=([a-f0-9-]+)/.exec(join.text)?.[1];
+  expect(key).toBeTruthy();
+  const id = hub.listRoster()[0].card.nodeId;
+  expect((await next('hive_status')).text).toContain('No saved identity');
+  expect((await next('hive_resume', { nickname: 'old-role' })).isError).toBe(
+    true,
+  );
+  expect((await next('hive_resume', { peer_key: randomUUID() })).isError).toBe(
+    true,
+  );
+  expect((await next('hive_resume', { peer_key: key })).isError).toBe(true);
+  expect(hub.listRoster()).toHaveLength(1);
+  await sender('hive_join_local', { nickname: 'sender' });
+  expect((await sender('hive_status')).text).not.toContain(key);
+  expect(
+    (await sender('hive_send', { to: 'old-role', body: 'saved private mail' }))
+      .isError,
+  ).toBe(false);
+  await vi.waitFor(async () =>
+    expect((await previous('hive_status')).text).toContain('unread: 1'),
+  );
+  await previous('hive_leave');
+  expect(
+    (await next('hive_resume', { peer_key: key, nickname: 'wrong' })).isError,
+  ).toBe(true);
+  expect(
+    (await next('hive_resume', { peer_key: key, nickname: 'old-role' })).text,
+  ).toContain('Resumed the same');
+  expect((await next('hive_check')).text).toContain('saved private mail');
+  expect(
+    (await next('hive_join_local', { nickname: 'new-role' })).isError,
+  ).toBe(true);
+  await next('hive_leave');
+  expect((await next('hive_resume')).text).toContain('You are "old-role"');
+  expect(hub.listRoster()).toHaveLength(2);
+  expect(
+    hub.listRoster().find((e) => e.card.nickname === 'old-role')?.card.nodeId,
+  ).toBe(id);
+}, 60000);
+
+it('rejects duplicate durable names at enrollment without creating a suffixed peer', async () => {
+  const lead = client(randomUUID());
+  const other = client(randomUUID());
+  await lead('hive_join_local', { nickname: 'lead' });
+  const conflict = await other('hive_join_local', { nickname: 'lead' });
+  expect(conflict.isError).toBe(true);
+  expect(conflict.text).toContain('Nickname unavailable');
+  expect(hub.listRoster().map((e) => e.card.nickname)).toEqual(['lead']);
+  expect(
+    (await other('hive_join_local', { nickname: 'another' })).isError,
+  ).toBe(false);
+});
+
 it('reconnects on a new port and drains spooled mail once, including after sender restart', async () => {
   const a = client(randomUUID());
   const b = client(randomUUID());
