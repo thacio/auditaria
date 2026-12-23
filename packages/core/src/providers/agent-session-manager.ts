@@ -19,6 +19,7 @@ import type { ToolRegistry } from '../tools/tool-registry.js';
 import { ToolExecutorServer } from './mcp-bridge/toolExecutorServer.js';
 import { resolveBridgeScriptPath } from './mcp-bridge/toolBridgeService.js'; // AUDITARIA_EXPOSE_MCP
 import { createProviderDriver } from './driverFactory.js'; // AUDITARIA_WORKFLOW
+import { AgentSessionStore, type SavedAgent } from './agent-session-store.js';
 import {
   discoverSessions as discoverSessionsImpl,
   type DiscoverOptions,
@@ -35,16 +36,16 @@ function dbg(..._args: unknown[]) {
 // Types
 // -------------------------------------------------------------------
 
-export type SessionMode = 'work' | 'consult';
-export type SessionProviderType =
-  | 'claude-cli'
-  | 'codex-cli'
-  | 'copilot-cli'
-  | 'agy-cli'
-  | 'auditaria-cli'; // AUDITARIA_AGENT_SESSION: added auditaria-cli // AUDITARIA_COPILOT_PROVIDER: added copilot-cli // AUDITARIA_AGY_PROVIDER: added agy-cli
+export type SessionMode = SavedAgent['mode'];
+export type SessionProviderType = SavedAgent['provider'];
 
 export interface AgentSession {
   id: string;
+  description?: string;
+  owner?: string;
+  nativeSessionId?: string;
+  interrupted?: boolean;
+  saveError?: string;
   provider: SessionProviderType;
   model?: string;
   effort?: CodexReasoningEffort;
@@ -56,6 +57,7 @@ export interface AgentSession {
   project?: AgentWorkspace;
   unregister?: () => void;
   idleTimer?: NodeJS.Timeout;
+  idTimer?: NodeJS.Timeout;
   hivePending?: Array<() => boolean>;
   hiveTimer?: NodeJS.Timeout;
   hiveTurn?: AbortController;
@@ -72,6 +74,11 @@ export interface AgentSession {
 }
 
 export interface SessionInfo {
+  description?: string;
+  owner?: string;
+  recovery?: 'resume' | 'unstarted' | 'unavailable';
+  interrupted?: boolean;
+  saveError?: string;
   nativeSessionId?: string;
   id: string;
   provider: SessionProviderType;
@@ -98,6 +105,8 @@ export interface SessionDetail {
 }
 
 export interface CreateSessionOpts {
+  description?: string;
+  owner?: string;
   workspace?: string;
   effort?: CodexReasoningEffort;
   provider: SessionProviderType;
@@ -164,6 +173,7 @@ function cleanupStalePromptFiles(cwd: string, maxAgeDays = 7): void {
 // -------------------------------------------------------------------
 
 export class AgentSessionManager {
+  private readonly store: AgentSessionStore;
   private sessions = new Map<string, AgentSession>();
   private counters = new Map<string, number>(); // per-provider counter for auto IDs
 
@@ -190,6 +200,7 @@ export class AgentSessionManager {
     ) => string,
   ) {
     dbg('constructor', { cwd });
+    this.store = new AgentSessionStore(cwd);
     cleanupStalePromptFiles(cwd);
   }
 
@@ -219,6 +230,41 @@ export class AgentSessionManager {
   }
 
   async createSession(opts: CreateSessionOpts): Promise<SessionInfo> {
+    return this.openSession(opts);
+  }
+
+  // Rebuild the prompt, bridge scope and permission filters through the same
+  // path as create. Never replay an interrupted instruction or silently replace
+  // a conversation whose provider cannot resume it.
+  async resumeSession(id: string): Promise<SessionInfo> {
+    this.assertNotDisposed();
+    const live = this.sessions.get(id);
+    if (live) return this.toSessionInfo(live);
+    const saved = this.store.get(id);
+    if (!saved)
+      throw new Error(
+        `Session "${id}" not found. Use list to find saved agents.`,
+      );
+    if (recoveryFor(saved) === 'unavailable') {
+      throw new Error(
+        `Session "${id}" has no resumable conversation. Check get or discover before creating a new session.`,
+      );
+    }
+    return this.openSession(
+      {
+        ...saved,
+        sessionId: id,
+        resumeNativeSessionId: saved.nativeSessionId,
+        systemContext: saved.customSystemContext,
+      },
+      saved,
+    );
+  }
+
+  private async openSession(
+    opts: CreateSessionOpts,
+    saved?: SavedAgent,
+  ): Promise<SessionInfo> {
     this.assertNotDisposed();
     const { provider, model, systemContext, effort } = opts;
     const workspace = await this.resolveWorkspace(opts.workspace);
@@ -256,9 +302,9 @@ export class AgentSessionManager {
         'Session IDs must be safe file names without path separators.',
       );
     }
-    if (this.sessions.has(sessionId)) {
+    if (this.sessions.has(sessionId) || (!saved && this.store.has(sessionId))) {
       throw new Error(
-        `Session "${sessionId}" already exists. Use a different ID or kill the existing session.`,
+        `Session "${sessionId}" already exists. Use send or resume, or choose another ID.`,
       );
     }
 
@@ -348,7 +394,12 @@ export class AgentSessionManager {
           `Provider "${provider}" does not support resuming a stored session.`,
         );
       }
-      driver.setSessionId(opts.resumeNativeSessionId);
+      try {
+        driver.setSessionId(opts.resumeNativeSessionId);
+      } catch (error) {
+        driver.dispose();
+        throw error;
+      }
       dbg('resuming native session', {
         provider,
         nativeId: opts.resumeNativeSessionId,
@@ -392,6 +443,10 @@ export class AgentSessionManager {
       },
     });
     const session: AgentSession = {
+      owner: opts.owner,
+      description: opts.description,
+      nativeSessionId: opts.resumeNativeSessionId,
+      interrupted: saved?.interrupted,
       project,
       unregister,
       workspace,
@@ -404,12 +459,19 @@ export class AgentSessionManager {
       allowSubAgents,
       driver,
       busy: false,
-      messageCount: 0,
-      createdAt: Date.now(),
-      lastMessageAt: Date.now(),
+      messageCount: saved?.messageCount ?? 0,
+      createdAt: saved?.createdAt ?? Date.now(),
+      lastMessageAt: saved?.lastMessageAt ?? Date.now(),
       customSystemContext: opts.systemContext, // Raw user-provided context (not the full auditaria prompt)
     };
 
+    try {
+      this.store.change(sessionId, saved, () => this.save(session));
+    } catch (error) {
+      unregister?.();
+      driver.dispose();
+      throw error;
+    }
     this.sessions.set(sessionId, session);
     dbg('created session', { id: sessionId, provider, model, mode });
 
@@ -426,16 +488,9 @@ export class AgentSessionManager {
     signal: AbortSignal,
     updateOutput?: (output: string) => void,
   ): Promise<string> {
+    if (!this.sessions.has(sessionId)) await this.resumeSession(sessionId);
     const session = this.sessions.get(sessionId);
-    if (!session) {
-      const active =
-        this.listSessions()
-          .map((s) => s.id)
-          .join(', ') || 'none';
-      throw new Error(
-        `Session "${sessionId}" not found. Active sessions: ${active}`,
-      );
-    }
+    if (!session) throw new Error(`Session "${sessionId}" was closed.`);
 
     if (session.busy) {
       throw new Error(
@@ -446,12 +501,27 @@ export class AgentSessionManager {
 
     clearTimeout(session.idleTimer);
     session.busy = true;
+    session.lastMessageAt = Date.now();
+    // Some CLIs assign their ID well before the first output event. Save it
+    // even during a long, silent first turn or a sudden host shutdown.
+    const checkId = () => {
+      if (this.sessions.get(sessionId) !== session) return;
+      const id = session.driver.getSessionId();
+      if (id && id !== session.nativeSessionId) this.checkpoint(session);
+      if (session.idTimer && session.nativeSessionId) {
+        clearInterval(session.idTimer);
+        session.idTimer = undefined;
+      }
+    };
+    if (!session.nativeSessionId)
+      session.idTimer = setInterval(checkId, 1000).unref();
     // AUDITARIA_AGENT_SESSION: Track initial message (raw LLM prompt, not driver-modified)
     if (session.messageCount === 0) {
       session.initialMessage = message;
     }
     session.partialOutput = ''; // Reset streaming buffer
     try {
+      this.save(session);
       // Pass system context on every call — some drivers (auditaria, claude) don't
       // persist --append-system-prompt-file across --resume sessions.
       const systemContext = session.systemContext;
@@ -466,6 +536,7 @@ export class AgentSessionManager {
       );
 
       for await (const event of generator) {
+        checkId();
         switch (event.type) {
           case ProviderEventType.Content: {
             // Append once. Rejoining every chunk made large turns quadratic.
@@ -509,6 +580,7 @@ export class AgentSessionManager {
       }
 
       session.messageCount++;
+      session.interrupted = signal.aborted;
       session.lastMessageAt = Date.now();
 
       // Build final response
@@ -525,9 +597,15 @@ export class AgentSessionManager {
       // AUDITARIA_AGENT_SESSION: Store last response and clear streaming buffer
       session.lastResponse = response;
       return response;
+    } catch (error) {
+      session.interrupted = true;
+      throw error;
     } finally {
+      clearInterval(session.idTimer);
+      session.idTimer = undefined;
       session.partialOutput = undefined;
       session.busy = false;
+      this.checkpoint(session);
       this.scheduleHiveTurn(session);
       // Opt in when running many agents. A live PTY may own background
       // tasks, so leave persistent sessions alone unless configured.
@@ -587,13 +665,41 @@ export class AgentSessionManager {
   // -------------------------------------------------------------------
 
   listSessions(): SessionInfo[] {
-    return Array.from(this.sessions.values()).map((s) => this.toSessionInfo(s));
+    return [
+      ...Array.from(this.sessions.values(), (s) => this.toSessionInfo(s)),
+      ...this.store.list().map(savedInfo),
+    ];
+  }
+
+  describeSession(id: string, description: string): void {
+    const live = this.sessions.get(id);
+    if (live) {
+      this.save({ ...live, description });
+      live.description = description;
+      live.saveError = undefined;
+      return;
+    }
+    const saved = this.store.get(id);
+    if (!saved) throw new Error(`Session "${id}" not found.`);
+    this.store.change(id, saved, () =>
+      this.store.save({ ...saved, description }, false),
+    );
   }
 
   // AUDITARIA_AGENT_SESSION: Full session detail for the 'get' action
   getSessionDetail(sessionId: string): SessionDetail | null {
     const session = this.sessions.get(sessionId);
-    if (!session) return null;
+    if (!session) {
+      const saved = this.store.get(sessionId);
+      return saved
+        ? {
+            info: savedInfo(saved),
+            output: '',
+            outputSource: 'none',
+            totalLines: 0,
+          }
+        : null;
+    }
 
     const output = session.busy
       ? (session.partialOutput ?? '')
@@ -617,9 +723,18 @@ export class AgentSessionManager {
   killSession(sessionId: string): void {
     const session = this.sessions.get(sessionId);
     if (!session) {
-      throw new Error(`Session "${sessionId}" not found.`);
+      const saved = this.store.get(sessionId);
+      if (!saved) throw new Error(`Session "${sessionId}" not found.`);
+      this.store.change(sessionId, saved, () => this.store.remove(sessionId));
+      return;
     }
+    this.store.remove(sessionId);
+    this.closeSession(session);
+  }
 
+  private closeSession(session: AgentSession): void {
+    const sessionId = session.id;
+    clearInterval(session.idTimer);
     clearTimeout(session.idleTimer);
     clearTimeout(session.hiveTimer);
     session.hivePending = undefined;
@@ -643,9 +758,10 @@ export class AgentSessionManager {
 
   disposeAll(): void {
     this.disposed = true;
-    for (const [id] of this.sessions) {
+    for (const [id, session] of this.sessions) {
       try {
-        this.killSession(id);
+        this.checkpoint(session, false);
+        this.closeSession(session);
       } catch {
         dbg('error killing session during disposeAll', id);
       }
@@ -720,16 +836,54 @@ export class AgentSessionManager {
   }
 
   private generateId(prefix: string): string {
-    const count = (this.counters.get(prefix) ?? 0) + 1;
+    let count = this.counters.get(prefix) ?? 0;
+    do {
+      count++;
+    } while (
+      this.sessions.has(`${prefix}-${count}`) ||
+      this.store.has(`${prefix}-${count}`)
+    );
     this.counters.set(prefix, count);
     return `${prefix}-${count}`;
+  }
+
+  private save(session: AgentSession, active = true): void {
+    const nativeSessionId =
+      session.driver.getSessionId() || session.nativeSessionId;
+    this.store.save(
+      {
+        ...session,
+        nativeSessionId,
+        interrupted: session.busy || !!session.interrupted,
+        canResume: session.driver.canResume && !!session.driver.setSessionId,
+      },
+      active,
+    );
+    session.nativeSessionId = nativeSessionId;
+    session.saveError = undefined;
+  }
+
+  private checkpoint(session: AgentSession, active = true): void {
+    // A killed session's pending generator can finish after its ID was reused.
+    if (this.sessions.get(session.id) !== session) return;
+    try {
+      this.save(session, active);
+    } catch (error) {
+      // Keep the provider's response available even if the disk filled mid-turn.
+      session.saveError = String(error);
+      dbg('could not checkpoint session', session.id, session.saveError);
+    }
   }
 
   private toSessionInfo(session: AgentSession): SessionInfo {
     return {
       id: session.id,
       provider: session.provider,
-      nativeSessionId: session.driver.getSessionId(),
+      nativeSessionId: session.driver.getSessionId() || session.nativeSessionId,
+      description: session.description,
+      owner: session.owner,
+      interrupted: session.interrupted,
+      saveError: session.saveError,
       workspace: session.workspace,
       effort: session.effort,
       model: session.model,
@@ -743,6 +897,22 @@ export class AgentSessionManager {
       hasOutput: !!(session.lastResponse || session.partialOutput),
     };
   }
+}
+
+function recoveryFor(saved: SavedAgent): SessionInfo['recovery'] {
+  if (saved.nativeSessionId && saved.canResume) return 'resume';
+  if (!saved.nativeSessionId && !saved.messageCount && !saved.interrupted)
+    return 'unstarted';
+  return 'unavailable';
+}
+
+function savedInfo(saved: SavedAgent): SessionInfo {
+  return {
+    ...saved,
+    busy: false,
+    hasOutput: false,
+    recovery: recoveryFor(saved),
+  };
 }
 
 // -------------------------------------------------------------------

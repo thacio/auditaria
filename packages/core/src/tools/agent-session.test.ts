@@ -46,6 +46,7 @@ describe('external_agent_session on a shared MCP host', () => {
   let manager: AgentSessionManager;
   let server: ToolExecutorServer;
   let tool: ExternalAgentSessionTool;
+  let openManager: () => AgentSessionManager;
   let url: string;
   const clients: Client[] = [];
   const connect = async (endpoint: string) => {
@@ -63,6 +64,7 @@ describe('external_agent_session on a shared MCP host', () => {
     project = join(dir, 'other project');
     await Promise.all([mkdir(host), mkdir(project)]);
     vi.stubEnv('CODEX_HOME', dir);
+    vi.stubEnv('GEMINI_CLI_HOME', dir);
     vi.stubEnv('CLAUDE_CONFIG_DIR', dir);
     resetCodexCatalogCache();
     const artifacts = new ArtifactService(join(host, '.auditaria'), dir);
@@ -84,18 +86,20 @@ describe('external_agent_session on a shared MCP host', () => {
     server = new ToolExecutorServer(registry, true);
     const port = await server.start();
     url = 'http://127.0.0.1:' + port + '/mcp';
-    manager = new AgentSessionManager(
-      host,
-      () => 'gemini',
-      () => ({
-        claude: true,
-        codex: true,
-        copilot: true,
-        agy: true,
-        auditaria: true,
-      }),
-      registry,
-    );
+    openManager = () =>
+      new AgentSessionManager(
+        host,
+        () => 'gemini',
+        () => ({
+          claude: true,
+          codex: true,
+          copilot: true,
+          agy: true,
+          auditaria: true,
+        }),
+        registry,
+      );
+    manager = openManager();
     manager.setToolBridgeInfo(server, 'bridge.js');
     vi.mocked(createProviderDriver).mockImplementation(async () => {
       let id: string | undefined;
@@ -209,6 +213,197 @@ describe('external_agent_session on a shared MCP host', () => {
         expect.objectContaining({ cwd: host, reasoningEffort: undefined }),
       );
     }
+  });
+
+  it('finds agents by task and restores the original workspace and permissions on first send', async () => {
+    const created = await send({
+      action: 'create',
+      provider: 'codex',
+      workspace: project,
+      description: '  Payroll\n totals ',
+      mode: 'consult',
+      model: 'gpt-6.3-astra',
+      effort: 'persistent',
+      system_context: 'Stay within the review scope.',
+    });
+    expect(created.llmContent).toContain('Payroll totals');
+    const session_id = 'codex-1';
+    await send({ action: 'send', session_id, message: 'review entries' });
+    manager.disposeAll();
+    manager = openManager();
+    manager.setToolBridgeInfo(server, 'bridge.js');
+    const list = await send({
+      action: 'list',
+      query: 'PAYroll',
+      mine: true,
+      workspace: project,
+      provider: 'codex',
+    });
+    expect(list.llmContent).toContain('saved (send to resume)');
+    expect(list.llmContent).toContain(session_id);
+    expect(list.llmContent).toContain(uuid);
+    expect(
+      (await send({ action: 'list', workspace: host })).llmContent,
+    ).not.toContain(session_id);
+    expect(
+      (await send({ action: 'get', session_id })).llmContent,
+    ).not.toContain('review entries');
+    expect(
+      (
+        await send({
+          action: 'describe',
+          session_id,
+          description: 'Audit totals',
+        })
+      ).error,
+    ).toBeUndefined();
+    expect(createProviderDriver).toHaveBeenCalledOnce();
+    manager.disposeAll();
+    manager = openManager();
+    manager.setToolBridgeInfo(server, 'bridge.js');
+    expect(
+      (await send({ action: 'list', query: 'audit' })).llmContent,
+    ).toContain('Audit totals');
+    expect(
+      (await send({ action: 'create', provider: 'codex', session_id })).error,
+    ).toBeDefined();
+    expect(
+      (await send({ action: 'create', provider: 'codex' })).llmContent,
+    ).toContain('codex-2');
+    const next = await send({
+      action: 'send',
+      session_id,
+      message: 'continue',
+    });
+    expect(next.llmContent).toBe('ab');
+    expect(createProviderDriver).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        cwd: project,
+        model: 'gpt-6.3-astra',
+        reasoningEffort: 'persistent',
+        readOnly: true,
+        toolBridgeExclude: expect.arrayContaining([
+          'shell',
+          'external_agent_session',
+        ]),
+      }),
+    );
+    const detail = await send({ action: 'get', session_id });
+    expect(detail.llmContent).toContain('Stay within the review scope.');
+    expect(detail.llmContent).toContain('Messages: 2');
+    expect(detail.llmContent).toContain('Audit totals');
+  });
+
+  it('restores only the selected chat from dozens of concurrent agents', async () => {
+    const agents = Array.from({ length: 36 }, (_, i) => ({
+      action: 'resume' as const,
+      provider: 'codex',
+      session_id: 'review-' + i,
+      description: 'Ledger for account ' + i,
+      native_session_id: 'thread-' + i,
+    }));
+    const created = await Promise.all(agents.map(send));
+    expect(created.filter((result) => result.error)).toEqual([]);
+    manager.disposeAll();
+    manager = openManager();
+    manager.setToolBridgeInfo(server, 'bridge.js');
+    vi.mocked(createProviderDriver).mockClear();
+    const all = await send({ action: 'list', mine: true });
+    expect(all.llmContent).toContain('36 of 36');
+    const match = await send({ action: 'list', query: 'ACCOUNT 23' });
+    expect(match.llmContent).toContain('1 of 1');
+    expect(match.llmContent).toContain('review-23');
+    expect(createProviderDriver).not.toHaveBeenCalled();
+    await send({ action: 'resume', session_id: 'review-23' });
+    expect(createProviderDriver).toHaveBeenCalledOnce();
+    expect(manager.getSessionDetail('review-23')?.info.nativeSessionId).toBe(
+      'thread-23',
+    );
+    expect(manager.listSessions().filter((s) => s.recovery)).toHaveLength(35);
+  });
+
+  it('tracks the actual calling chat across MCP restarts without guessing for anonymous clients', async () => {
+    const client = await connect(url);
+    const call = async (
+      args: Record<string, unknown>,
+      _meta: Record<string, string>,
+    ) => client.callTool({ name: tool.name, arguments: args, _meta });
+    const codex = { threadId: uuid };
+    const claude = { 'claudecode/sessionId': uuid };
+    await call(
+      { action: 'create', provider: 'claude', session_id: 'alpha' },
+      codex,
+    );
+    await call(
+      {
+        action: 'describe',
+        session_id: 'alpha',
+        description: 'First reviewer',
+      },
+      codex,
+    );
+    await call(
+      { action: 'create', provider: 'codex', session_id: 'beta' },
+      claude,
+    );
+    manager.disposeAll();
+    manager = openManager();
+    manager.setToolBridgeInfo(server, 'bridge.js');
+    const mine = { action: 'list', mine: true };
+    const first = JSON.stringify(await call(mine, codex));
+    expect(first).toContain('First reviewer');
+    expect(first).not.toContain('beta');
+    expect(JSON.stringify(await call(mine, claude))).toContain('beta');
+    expect(JSON.stringify(await call(mine, {}))).toContain(
+      'Caller ID unavailable',
+    );
+    expect(
+      JSON.stringify(await call({ action: 'list', limit: 1 }, {})),
+    ).toContain('1 of 2');
+    expect(
+      JSON.stringify(await call({ action: 'get', session_id: 'alpha' }, codex)),
+    ).toContain('send to start');
+    await call({ action: 'kill', session_id: 'beta' }, claude);
+    expect(createProviderDriver).toHaveBeenCalledTimes(2);
+    await call({ action: 'resume', session_id: 'alpha' }, codex);
+    expect(createProviderDriver).toHaveBeenCalledTimes(3);
+    expect(manager.listSessions().map((s) => s.id)).toEqual(['alpha']);
+    await call({ action: 'kill', session_id: 'alpha' }, codex);
+    manager.disposeAll();
+    manager = openManager();
+    expect(manager.listSessions()).toEqual([]);
+  });
+
+  it('validates descriptions and keeps local resume separate from native resume', () => {
+    const session_id = 'review';
+    expect(
+      tool.validateToolParams({ action: 'resume', session_id }),
+    ).toBeNull();
+    expect(
+      tool.validateToolParams({ action: 'resume', session_id, mode: 'work' }),
+    ).toMatch(/original settings/);
+    expect(
+      tool.validateToolParams({ action: 'resume', native_session_id: uuid }),
+    ).toMatch(/provider/);
+    expect(
+      tool.validateToolParams({
+        action: 'resume',
+        provider: 'auditaria',
+        native_session_id: uuid,
+      }),
+    ).toMatch(/not resumable/);
+    for (const description of ['', '   ', 'x'.repeat(161)]) {
+      expect(
+        tool.validateToolParams({
+          action: 'describe',
+          session_id,
+          description,
+        }),
+      ).toBeTruthy();
+    }
+    expect(tool.validateToolParams({ action: 'list', limit: 0 })).toMatch(
+      /limit/,
+    );
   });
 
   it('rejects invalid efforts, workspace changes on send, and missing targets', async () => {

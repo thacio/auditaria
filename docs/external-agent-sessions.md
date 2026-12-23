@@ -59,6 +59,7 @@ Call `external_agent_session` with the following arguments to start a session.
   "workspace": "C:/projects/report",
   "model": "gpt-6.3-astra",
   "effort": "persistent",
+  "description": "Check payroll totals against the ledger",
   "session_id": "review"
 }
 ```
@@ -81,9 +82,48 @@ Each line below is a separate tool call.
 {"action":"send","session_id":"review","message":"Review the latest changes."}
 {"action":"get","session_id":"review"}
 {"action":"list"}
-{"action":"kill","session_id":"review"}
-{"action":"create","provider":"claude","workspace":"C:/projects/report","effort":"high"}
+{"action":"describe","session_id":"review","description":"Payroll review, waiting for May ledger"}
+{"action":"create","provider":"claude","workspace":"C:/projects/report","effort":"high","description":"Review report citations"}
 ```
+
+## Recover the roster after restarting Auditaria or the computer
+
+Start the host again from the same launch folder, even if individual agents
+worked in other directories. Call `list` to see live and saved agents, ordered
+by last activity. Use the original local ID to continue. Listing, inspecting and
+editing descriptions leave saved agents offline.
+
+```jsonl
+{"action":"list","mine":true}
+{"action":"list","query":"payroll","workspace":"C:/projects/report","limit":10}
+{"action":"get","session_id":"review"}
+{"action":"send","session_id":"review","message":"Check which months are complete before continuing."}
+```
+
+- `send` reopens a saved agent on demand. You can also use
+  `{"action":"resume","session_id":"review"}` to prepare it without sending
+  anything. An agent that never received a message starts its first chat.
+  Auditaria restores the workspace, model, effort, mode, delegation setting and
+  custom instructions. Keep the original workspace and provider history
+  available.
+- An interrupted turn may have made changes. Inspect them before retrying.
+  Auditaria never resends the interrupted message. Recovery needs a native ID
+  from a resumable CLI. If none was captured or the provider cannot resume
+  history, the entry stays visible with `cannot resume`. Try `discover` for
+  Claude Code and Codex, including chats from before this feature was installed.
+- `mine` matches the creating chat's provider and native ID, when available. It
+  is a convenience filter on the shared host. If the caller ID changed or is
+  unavailable, omit `mine`. Search with `query` across descriptions, local and
+  native IDs, owner IDs and workspace paths. You can also filter by `provider`.
+- Set a short `description` (up to 160 characters) on create or native resume.
+  Use `describe` to change it as the task evolves. It is a label only.
+- The roster is stored under `external-agents` in the user's Auditaria runtime
+  directory, usually `~/.auditaria`. Descriptions and custom `system_context`
+  are stored in plain text. Keep secrets out of both. Prompts and output
+  previews stay in memory. The provider manages its own chat history.
+- When finished, use `{"action":"kill","session_id":"review"}` to remove the
+  live or saved entry. The provider's own transcript remains available according
+  to its retention settings.
 
 ## Find and resume a chat
 

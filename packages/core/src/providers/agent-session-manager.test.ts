@@ -5,12 +5,19 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import {
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ToolRegistry } from '../tools/tool-registry.js';
 import { ProviderEventType, type ProviderDriver } from './types.js';
 import { AgentSessionManager } from './agent-session-manager.js';
+import { Storage } from '../config/storage.js';
 import type { AgentBridgeScope } from './mcp-bridge/agentBridgeContext.js';
 import { ToolExecutorServer } from './mcp-bridge/toolExecutorServer.js';
 import { resolveBridgeScriptPath } from './mcp-bridge/toolBridgeService.js';
@@ -59,6 +66,7 @@ function deferred<T>() {
 describe('AgentSessionManager bridge lifecycle', () => {
   let cwd: string;
   let manager: AgentSessionManager;
+  let openManager: (dir?: string) => AgentSessionManager;
   const registry = { getAllTools: () => [] } as unknown as ToolRegistry;
 
   beforeEach(() => {
@@ -67,23 +75,169 @@ describe('AgentSessionManager bridge lifecycle', () => {
     startServer.mockReset().mockResolvedValue(19751);
     vi.mocked(resolveBridgeScriptPath).mockResolvedValue('bridge.js');
     cwd = mkdtempSync(join(tmpdir(), 'agent-session-lifecycle-'));
-    manager = new AgentSessionManager(
-      cwd,
-      () => 'gemini',
-      () => ({
-        claude: true,
-        codex: true,
-        copilot: true,
-        agy: true,
-        auditaria: true,
-      }),
-      registry,
-    );
+    vi.stubEnv('GEMINI_CLI_HOME', cwd);
+    openManager = (dir = cwd) =>
+      new AgentSessionManager(
+        dir,
+        () => 'gemini',
+        () => ({
+          claude: true,
+          codex: true,
+          copilot: true,
+          agy: true,
+          auditaria: true,
+        }),
+        registry,
+      );
+    manager = openManager();
   });
 
   afterEach(() => {
     manager.disposeAll();
+    vi.unstubAllEnvs();
     rmSync(cwd, { recursive: true, force: true });
+  });
+
+  it('checkpoints a silent first turn before shutdown and resumes only on demand', async () => {
+    const gate = deferred<void>();
+    const sent: string[] = [];
+    let nativeId: string | undefined;
+    const restore = vi.fn((id: string) => {
+      nativeId = id;
+    });
+    vi.mocked(createProviderDriver).mockImplementation(async () => ({
+      async *sendMessage(message: string) {
+        sent.push(message);
+        nativeId = 'native-42';
+        await gate.promise;
+        yield { type: ProviderEventType.Content, text: 'private answer' };
+      },
+      async interrupt() {},
+      getSessionId: () => nativeId,
+      setSessionId: restore,
+      canResume: true,
+      dispose: vi.fn(),
+    }));
+    const { id } = await manager.createSession({
+      provider: 'claude-cli',
+      description: 'First pass',
+      allowSubAgents: true,
+    });
+    const pending = manager.sendMessage(
+      id,
+      'private request',
+      new AbortController().signal,
+    );
+    const base = join(Storage.getGlobalRuntimeDir(), 'external-agents');
+    const folder = join(base, readdirSync(base)[0]);
+    const file = join(folder, readdirSync(folder)[0]);
+    await vi.waitFor(
+      () => expect(readFileSync(file, 'utf8')).toContain('native-42'),
+      { timeout: 4000 },
+    );
+    const snapshot = readFileSync(file, 'utf8');
+    expect(snapshot).not.toContain('private request');
+    expect(snapshot).not.toContain('External Agent Session Context');
+    expect(snapshot).not.toContain('driver');
+    manager.disposeAll();
+    gate.resolve();
+    await pending;
+    expect(readFileSync(file, 'utf8')).not.toContain('private answer');
+    // Simulate a hard reboot with the in-flight record and a reused PID.
+    writeFileSync(
+      file,
+      JSON.stringify({ ...JSON.parse(snapshot), savedAt: 1 }),
+    );
+    writeFileSync(join(folder, 'broken.json'), '{');
+    manager = openManager();
+    nativeId = undefined;
+    expect(manager.listSessions()).toMatchObject([
+      { id, interrupted: true, busy: false, recovery: 'resume' },
+    ]);
+    expect(manager.getSessionDetail(id)?.info.nativeSessionId).toBe(
+      'native-42',
+    );
+    expect(createProviderDriver).toHaveBeenCalledOnce();
+    await manager.resumeSession(id);
+    expect(restore).toHaveBeenCalledWith('native-42');
+    expect(
+      registerAgent.mock.calls
+        .at(-1)![1]
+        .excluded.has('external_agent_session'),
+    ).toBe(false);
+    expect(sent).toEqual(['private request']);
+    await manager.sendMessage(
+      id,
+      'check progress',
+      new AbortController().signal,
+    );
+    expect(sent).toEqual(['private request', 'check progress']);
+    expect(manager.getSessionDetail(id)?.info.interrupted).toBe(false);
+    expect(readFileSync(file, 'utf8')).not.toContain('private answer');
+  });
+
+  it('never turns unrecoverable history into a fresh chat and retains the saved entry on failure', async () => {
+    const driver: ProviderDriver = {
+      async *sendMessage() {
+        yield { type: ProviderEventType.Content, text: 'done' };
+      },
+      async interrupt() {},
+      getSessionId: () => 'native-id',
+      dispose: vi.fn(),
+      canResume: false,
+    };
+    vi.mocked(createProviderDriver).mockResolvedValue(driver);
+    const { id } = await manager.createSession({ provider: 'codex-cli' });
+    await manager.sendMessage(id, 'test', new AbortController().signal);
+    manager.disposeAll();
+    manager = openManager();
+    await expect(
+      manager.sendMessage(id, 'continue', new AbortController().signal),
+    ).rejects.toThrow(/no resumable/);
+    expect(createProviderDriver).toHaveBeenCalledOnce();
+    expect(manager.listSessions()).toMatchObject([
+      { id, recovery: 'unavailable' },
+    ]);
+    manager.killSession(id);
+    expect(manager.listSessions()).toEqual([]);
+  });
+
+  it('isolates launch directories and detects a saved agent deleted while its driver loads', async () => {
+    const driver = {
+      async *sendMessage() {},
+      async interrupt() {},
+      getSessionId: () => undefined,
+      dispose: vi.fn(),
+      canResume: true,
+      setSessionId: vi.fn(),
+    };
+    vi.mocked(createProviderDriver).mockResolvedValue(driver);
+    const { id } = await manager.createSession({ provider: 'codex-cli' });
+    const peer = openManager();
+    const elsewhere = openManager(join(cwd, 'other-host'));
+    try {
+      expect(peer.listSessions()).toEqual([]);
+      await expect(peer.resumeSession(id)).rejects.toThrow(
+        /another Auditaria host/,
+      );
+      manager.disposeAll();
+      manager = openManager();
+      expect(elsewhere.listSessions()).toEqual([]);
+      const gate = deferred<ProviderDriver>();
+      vi.mocked(createProviderDriver).mockReturnValueOnce(gate.promise);
+      const opening = manager.resumeSession(id);
+      await vi.waitFor(() =>
+        expect(createProviderDriver).toHaveBeenCalledTimes(2),
+      );
+      peer.killSession(id);
+      gate.resolve(driver);
+      await expect(opening).rejects.toThrow(/changed/);
+      expect(manager.listSessions()).toEqual([]);
+      expect(driver.dispose).toHaveBeenCalledTimes(2);
+    } finally {
+      peer.disposeAll();
+      elsewhere.disposeAll();
+    }
   });
 
   it('only releases an opted-in idle process, keeps the session and cancels release on kill', async () => {

@@ -11,6 +11,9 @@
 import type { FunctionDeclaration } from '@google/genai';
 import { resolve } from 'node:path';
 import { bridgeContext } from '../providers/mcp-bridge/agentBridgeContext.js';
+import { MAX_AGENT_DESCRIPTION } from '../providers/agent-session-store.js';
+import type { SessionInfo } from '../providers/agent-session-manager.js';
+import { normalizePath } from '../utils/paths.js';
 import {
   CODEX_REASONING_EFFORTS,
   CLAUDE_REASONING_EFFORTS,
@@ -41,6 +44,7 @@ const ACTIONS = [
   'create',
   'send',
   'list',
+  'describe',
   'get',
   'kill',
   'resume',
@@ -118,6 +122,8 @@ interface ExternalAgentSessionParams {
   action: Action;
   provider?: string;
   session_id?: string;
+  description?: string;
+  mine?: boolean;
   message?: string;
   model?: string;
   mode?: string;
@@ -127,7 +133,7 @@ interface ExternalAgentSessionParams {
   output_offset?: number;
   output_limit?: number;
   // AUDITARIA_AGENT_SESSION: Resume a stored native CLI session.
-  // Required for 'resume' action; optional on 'create' (acts as a resume).
+  // Omit for resume by saved local session_id.
   native_session_id?: string;
   // AUDITARIA_AGENT_SESSION: Discover filters
   query?: string;
@@ -144,7 +150,7 @@ const buildDescription = (
 ) => `Manage sessions with alternative LLM providers as external sub-agents. Each sub-agent runs in its own session with its own conversation context and access to Auditaria's tools (file ops, search, browser, etc.).
 
 Default workspace: ${workspace}. Set workspace on create/resume to run in another project, including outside this folder. Use an absolute path on the Auditaria host. Each session keeps that directory. Set effort only to override the Codex or Claude Code default.
-Use current for the calling chat's native_session_id. Use list or get for a managed agent's native_session_id once its CLI has started. Use the local session_id for send/get/kill.
+After a restart, use list to recover your agents, then send with the original local session_id. No need to save native IDs. Check interrupted work before continuing. Use current for the calling chat's native_session_id.
 
 Available providers:
 - "claude" — Claude Code CLI (${ids('claude')})
@@ -161,12 +167,13 @@ Both work. Pick "agy" for the lightest path (no API key, file saved directly); p
 You can spawn any provider, including the same one you are running on.
 
 Actions:
-- create: Start a new sub-agent session. Returns the session ID. Optionally pass native_session_id to resume an existing stored CLI session inside the new local session.
+- create: Start a new sub-agent session. Give it a short description of its task for later retrieval. Optionally set a memorable session_id or supply native_session_id to resume a CLI chat.
 - send: Send a message to an existing session. Returns the sub-agent's full response. IMPORTANT: This blocks until the sub-agent finishes, which can take minutes. Prefer running send calls as background tasks so you can continue working. Use "get" to check on a busy session's progress without blocking.
-- list: Quick overview of all active sessions. Shows: id, provider, model, mode, busy status, message count, age, plus truncated role/context and initial prompt for each session. Use this to recall what sessions exist and what they're for.
+- list: Active and saved agents on this host, newest activity first. Filter by mine=true (this calling chat), query, workspace, provider or limit. If your chat ID changed, omit mine and search by description.
+- describe: Set or update a short description on a live or saved agent using session_id and description. This does not send it a message.
 - get: Deep inspect a single session. Shows: full custom system context, full initial prompt, and paginated output with line numbers. Works on busy sessions too — shows live streaming output so you can check progress without waiting. Output uses tail mode by default (last 50 lines); use output_offset/output_limit to navigate. Use output_offset=0 to read from the start.
-- kill: Terminate a session and free its resources.
-- resume: Open a stored CLI session by its native session ID. Requires provider + native_session_id. Use discover first to find IDs. Works for Claude, Codex, and Copilot (not auditaria — Gemini sessions are not resumable).
+- kill: Terminate and remove a local agent from the roster. Its provider's transcript is unaffected.
+- resume: Use just session_id to reopen a saved agent with its original settings, or provider + native_session_id to open a separate CLI chat. Claude, Codex, Copilot and Antigravity support native resume. Auditaria/Gemini history cannot be resumed.
 - current: Return the caller’s native chat ID when available.
 - discover: List stored CLI sessions on disk for workspace (default above), sorted newest-first. Returns native session IDs you can feed to resume. Optional filters: provider, query (substring of ID/title/prompts), limit (default 20), all_projects (default false).
 
@@ -178,7 +185,7 @@ Sub-agent spawning:
 - By default, sub-agents cannot spawn their own sub-agents.
 - Set allow_sub_agents=true to enable recursive sub-agent chains.
 
-Sessions persist for multi-turn conversations. Use system_context on create to give the sub-agent specific instructions about its role or task.
+Auditaria saves descriptions, custom system_context and session settings locally until kill. Use system_context for role instructions. Keep secrets out of descriptions and instructions.
 
 IMPORTANT — Non-blocking usage pattern (recommended):
 Calling "send" directly blocks the main thread and prevents parallel work.
@@ -267,7 +274,18 @@ export class ExternalAgentSessionTool extends BaseDeclarativeTool<
           session_id: {
             type: 'string',
             description:
-              'Session ID. Auto-generated on create, required for send/get/kill.',
+              'Local ID. Auto-generated on create. Use for send, get, describe, resume or kill.',
+          },
+          description: {
+            type: 'string',
+            description:
+              'Short, searchable purpose of this agent, e.g. "Check payroll totals". Optional on create or native resume, required on describe.',
+            maxLength: MAX_AGENT_DESCRIPTION,
+          },
+          mine: {
+            type: 'boolean',
+            description:
+              'On list, only show agents created by this calling chat. Requires an identifiable caller. Defaults to false.',
           },
           message: {
             type: 'string',
@@ -279,7 +297,7 @@ export class ExternalAgentSessionTool extends BaseDeclarativeTool<
           workspace: {
             type: 'string',
             description:
-              'Existing working directory on the Auditaria host for create, resume or discover. Relative paths resolve from the default workspace. Omit to use the default.',
+              'Working directory for create, native resume or discover, or an exact workspace filter on list. Relative paths resolve from the default workspace.',
           },
           mode: {
             type: 'string',
@@ -312,17 +330,17 @@ export class ExternalAgentSessionTool extends BaseDeclarativeTool<
           native_session_id: {
             type: 'string',
             description:
-              'Native CLI session ID (from "discover") to resume. Required for "resume" action; optional on "create" to immediately resume a stored session in the new local session.',
+              'Provider session ID from discover, list or get. Supply with provider for native resume or create. Omit to resume by local ID.',
           },
           query: {
             type: 'string',
             description:
-              'For "discover" action only. Case-insensitive substring filter applied to native session ID, title and prompts.',
+              'Case-insensitive substring. Search list by ID, description, owner or workspace, or discover by native ID, title or prompts.',
           },
           limit: {
             type: 'number',
             description:
-              'For "discover" action only. Maximum number of sessions returned. Default: 20.',
+              'Maximum results for list (default all) or discover (default 20).',
           },
           all_projects: {
             type: 'boolean',
@@ -350,13 +368,52 @@ export class ExternalAgentSessionTool extends BaseDeclarativeTool<
       return 'provider is required for "create" action. Options: "claude", "codex", "copilot", "agy", "auditaria"';
     }
 
+    const localResume = params.action === 'resume' && !params.native_session_id;
+    if (localResume) {
+      if (!params.session_id)
+        return 'Use session_id to resume a saved agent or provider + native_session_id to resume a CLI chat.';
+      if (
+        params.provider ||
+        params.workspace !== undefined ||
+        params.effort ||
+        params.model ||
+        params.mode ||
+        params.allow_sub_agents !== undefined ||
+        params.system_context !== undefined ||
+        params.description !== undefined
+      ) {
+        return 'Use only session_id to resume a saved agent with its original settings. Use describe to edit its description.';
+      }
+    }
     const starting = params.action === 'create' || params.action === 'resume';
+    if (
+      params.action === 'describe' &&
+      (!params.session_id || !params.description)
+    ) {
+      return 'session_id and description are required for "describe".';
+    }
+    if (
+      params.description !== undefined &&
+      (!params.description.trim() ||
+        (!starting && params.action !== 'describe'))
+    ) {
+      return 'Provide a nonblank description on create, native resume or describe.';
+    }
+    if (params.mine && params.action !== 'list')
+      return 'mine is only supported on list.';
+    if (
+      (params.action === 'list' || params.action === 'discover') &&
+      params.limit !== undefined &&
+      (!Number.isInteger(params.limit) || params.limit < 1)
+    )
+      return 'limit must be a positive integer.';
     if (
       params.workspace !== undefined &&
       !starting &&
+      params.action !== 'list' &&
       params.action !== 'discover'
     ) {
-      return 'workspace is only supported on create, resume and discover.';
+      return 'workspace is only supported on create, resume, list and discover.';
     }
     if (params.effort) {
       if (
@@ -391,23 +448,12 @@ export class ExternalAgentSessionTool extends BaseDeclarativeTool<
       return 'session_id is required for "kill" action';
     }
 
-    // AUDITARIA_AGENT_SESSION: resume requires provider + native_session_id; auditaria cannot resume
-    if (params.action === 'resume') {
-      if (!params.provider)
-        return 'provider is required for "resume" action. Options: "claude", "codex"';
-      if (!params.native_session_id)
-        return 'native_session_id is required for "resume" action. Use the "discover" action to find one.';
-      if (params.provider === 'agy')
-        return 'Antigravity does not support resume.';
-      if (params.provider === 'auditaria') {
-        return 'provider "auditaria" cannot be resumed — Auditaria/Gemini sub-agent sessions do not support cross-restart resume.';
-      }
+    if (params.action === 'resume' && !localResume && !params.provider) {
+      return 'provider is required with native_session_id.';
     }
 
     // AUDITARIA_AGENT_SESSION: discover param sanity
     if (params.action === 'discover') {
-      if (params.limit !== undefined && params.limit < 1)
-        return 'limit must be >= 1';
       if (
         params.provider &&
         params.provider !== 'claude' &&
@@ -419,7 +465,7 @@ export class ExternalAgentSessionTool extends BaseDeclarativeTool<
 
     // AUDITARIA_AGENT_SESSION: native_session_id on create requires resumable provider
     if (
-      params.action === 'create' &&
+      starting &&
       params.native_session_id &&
       params.provider === 'auditaria'
     ) {
@@ -501,13 +547,17 @@ class ExternalAgentSessionInvocation extends BaseToolInvocation<
       case 'send':
         return `Send message to session ${session_id}`;
       case 'list':
-        return 'List active external agent sessions';
+        return 'List live and saved external agent sessions';
+      case 'describe':
+        return `Update description of session ${session_id}`;
       case 'get':
         return `Inspect session ${session_id}`;
       case 'kill':
         return `Kill session ${session_id}`;
       case 'resume':
-        return `Resume stored ${provider} session ${native_session_id}`;
+        return native_session_id
+          ? `Resume stored ${provider} session ${native_session_id}`
+          : `Reopen agent ${session_id}`;
       case 'current':
         return 'Identify the calling chat session';
       case 'discover':
@@ -517,26 +567,35 @@ class ExternalAgentSessionInvocation extends BaseToolInvocation<
     }
   }
 
+  // A shared MCP host's own chat is never a fallback for an anonymous client.
+  private get caller() {
+    const bridge = bridgeContext.getStore();
+    if (bridge) return bridge.caller;
+    const type = this.config.getProviderConfig()?.type;
+    const nativeSessionId = this.config
+      .getProviderManager()
+      ?.getDriverSessionId();
+    if (!nativeSessionId || (type !== 'claude-cli' && type !== 'codex-cli'))
+      return undefined;
+    return {
+      provider: type === 'claude-cli' ? 'claude' : 'codex',
+      nativeSessionId,
+    };
+  }
+
+  private get owner(): string | undefined {
+    const caller = this.caller;
+    return caller ? `${caller.provider}:${caller.nativeSessionId}` : undefined;
+  }
+
   async execute(options: ExecuteOptions): Promise<ToolResult> {
     const { abortSignal: signal, updateOutput } = options;
     try {
       if (this.params.action === 'current') {
-        const bridge = bridgeContext.getStore();
-        const type = bridge ? undefined : this.config.getProviderConfig()?.type;
-        const nativeSessionId = bridge
-          ? bridge.caller?.nativeSessionId
-          : this.config.getProviderManager()?.getDriverSessionId();
-        const provider = bridge
-          ? bridge.caller?.provider
-          : type === 'claude-cli'
-            ? 'claude'
-            : type === 'codex-cli'
-              ? 'codex'
-              : undefined;
-        const text =
-          provider && nativeSessionId
-            ? `provider=${provider}, native_session_id=${nativeSessionId}`
-            : 'Caller ID unavailable. The client did not supply a Codex thread or Claude Code session ID. Use discover with workspace and query to find stored chats.';
+        const caller = this.caller;
+        const text = caller
+          ? `provider=${caller.provider}, native_session_id=${caller.nativeSessionId}`
+          : 'Caller ID unavailable. The client did not supply a Codex thread or Claude Code session ID. Use discover with workspace and query to find stored chats.';
         return { llmContent: text, returnDisplay: text };
       }
 
@@ -545,7 +604,20 @@ class ExternalAgentSessionInvocation extends BaseToolInvocation<
       switch (this.params.action) {
         case 'create':
         case 'resume':
+          if (
+            this.params.action === 'resume' &&
+            !this.params.native_session_id
+          ) {
+            const info = await manager.resumeSession(this.params.session_id!);
+            const text = `Agent "${info.id}" is ready in ${info.workspace}. Use send to continue.${info.interrupted ? ' The previous turn was interrupted. Check its effects first.' : ''}`;
+            return { llmContent: text, returnDisplay: text };
+          }
           return await this.executeCreate(manager);
+        case 'describe': {
+          manager.describeSession(this.params.session_id!, this.description!);
+          const text = `Updated ${this.params.session_id}: ${this.description}`;
+          return { llmContent: text, returnDisplay: text };
+        }
         case 'send':
           return await this.executeSend(manager, signal, updateOutput);
         case 'list':
@@ -593,6 +665,8 @@ class ExternalAgentSessionInvocation extends BaseToolInvocation<
 
     const info = await manager.createSession({
       provider,
+      description: this.description,
+      owner: this.owner,
       sessionId: this.params.session_id,
       workspace: this.workspace,
       effort: this.params.effort || undefined,
@@ -609,6 +683,7 @@ class ExternalAgentSessionInvocation extends BaseToolInvocation<
         ? `Sub-agent session created and resumed stored session "${this.params.native_session_id}".`
         : `Sub-agent session created successfully.`,
       `- Session ID: ${info.id}`,
+      ...(info.description ? [`- Description: ${info.description}`] : []),
       `- Workspace: ${info.workspace}`,
       `- Effort: ${info.effort ?? 'CLI default'}`,
       ...(info.nativeSessionId
@@ -627,6 +702,10 @@ class ExternalAgentSessionInvocation extends BaseToolInvocation<
         ? `Resumed ${info.provider} session: ${info.id}`
         : `Created session: ${info.id} (${info.provider})`,
     };
+  }
+
+  private get description(): string | undefined {
+    return this.params.description?.trim().replace(/\s+/g, ' ');
   }
 
   private get workspace(): string | undefined {
@@ -723,34 +802,57 @@ class ExternalAgentSessionInvocation extends BaseToolInvocation<
   private executeList(
     manager: import('../providers/agent-session-manager.js').AgentSessionManager,
   ): ToolResult {
-    const sessions = manager.listSessions();
+    const owner = this.owner;
+    if (this.params.mine && !owner) {
+      throw new Error(
+        'Caller ID unavailable. Omit mine and filter list by query or workspace.',
+      );
+    }
+    const query = this.params.query?.trim().toLowerCase();
+    const workspace =
+      this.params.workspace === undefined
+        ? undefined
+        : normalizePath(resolve(this.config.getWorkingDir(), this.workspace!));
+    const matches = manager
+      .listSessions()
+      .filter((s) => {
+        if (this.params.mine && s.owner !== owner) return false;
+        if (
+          this.params.provider &&
+          s.provider !== `${this.params.provider}-cli`
+        )
+          return false;
+        if (workspace && normalizePath(s.workspace) !== workspace) return false;
+        return (
+          !query ||
+          [s.id, s.description, s.workspace, s.nativeSessionId, s.owner].some(
+            (value) => value?.toLowerCase().includes(query),
+          )
+        );
+      })
+      .sort((a, b) => b.lastMessageAt - a.lastMessageAt);
+    const sessions = matches.slice(0, this.params.limit);
 
     if (sessions.length === 0) {
       return {
-        llmContent: 'No active external agent sessions.',
-        returnDisplay: 'No active sessions',
+        llmContent:
+          'No matching external agent sessions. If the calling chat changed, omit mine or try discover for older CLI chats.',
+        returnDisplay: 'No matching sessions',
       };
     }
 
     const lines = sessions.map((s) => {
-      const age = Math.round((Date.now() - s.createdAt) / 1000);
-      let line = `- ${s.id}: provider=${s.provider}, model=${s.model || 'auto'}, mode=${s.mode}, busy=${s.busy}, messages=${s.messageCount}, age=${age}s`;
+      const age = Math.round((Date.now() - s.lastMessageAt) / 1000);
+      let line = `- ${s.id}: ${s.description ? s.description + ' | ' : ''}status=${status(s)}, provider=${s.provider}, model=${s.model || 'auto'}, mode=${s.mode}, busy=${s.busy}, messages=${s.messageCount}, last activity=${age}s ago`;
+      if (s.owner) line += `, owner=${s.owner === owner ? 'mine' : s.owner}`;
       line += `, workspace=${s.workspace}, effort=${s.effort ?? 'default'}`;
       if (s.nativeSessionId) line += `, native_session_id=${s.nativeSessionId}`;
       // AUDITARIA_AGENT_SESSION: Include truncated context/prompt so LLM can recall session purpose after compression
-      if (s.customSystemContext) {
-        const truncated =
-          s.customSystemContext.length > 150
-            ? s.customSystemContext.slice(0, 150) + '...'
-            : s.customSystemContext;
-        line += `\n  Role: ${truncated}`;
+      if (!s.description && s.customSystemContext) {
+        line += `\n  Role: ${truncate(s.customSystemContext, 150)}`;
       }
-      if (s.initialMessage) {
-        const truncated =
-          s.initialMessage.length > 150
-            ? s.initialMessage.slice(0, 150) + '...'
-            : s.initialMessage;
-        line += `\n  Initial prompt: ${truncated}`;
+      if (!s.description && s.initialMessage) {
+        line += `\n  Initial prompt: ${truncate(s.initialMessage, 150)}`;
       }
       if (s.hasOutput) {
         line += `\n  Has output: yes (use "get" action to inspect)`;
@@ -758,10 +860,10 @@ class ExternalAgentSessionInvocation extends BaseToolInvocation<
       return line;
     });
 
-    const result = `Active external agent sessions (${sessions.length}):\n${lines.join('\n')}`;
+    const result = `External agent sessions (${sessions.length} of ${matches.length}):\n${lines.join('\n')}`;
     return {
       llmContent: result,
-      returnDisplay: `${sessions.length} active session(s)`,
+      returnDisplay: `${sessions.length} of ${matches.length} session(s)`,
     };
   }
 
@@ -787,6 +889,8 @@ class ExternalAgentSessionInvocation extends BaseToolInvocation<
 
     // Session metadata
     sections.push(`Session: ${info.id}`);
+    if (info.description) sections.push(`Description: ${info.description}`);
+    if (info.owner) sections.push(`Owner: ${info.owner}`);
     sections.push(
       `Workspace: ${info.workspace}, Effort: ${info.effort ?? 'default'}`,
     );
@@ -796,7 +900,8 @@ class ExternalAgentSessionInvocation extends BaseToolInvocation<
       `Provider: ${info.provider}, Model: ${info.model || 'auto'}, Mode: ${info.mode}`,
     );
     sections.push(
-      `Status: ${info.busy ? 'BUSY (processing)' : 'idle'}, Messages: ${info.messageCount}, Age: ${age}s`,
+      `Status: ${status(info)}, Messages: ${info.messageCount}, Age: ${age}s`,
+      `Last activity: ${new Date(info.lastMessageAt).toISOString()}`,
     );
 
     // Custom system context (the user-settable part only)
@@ -811,7 +916,11 @@ class ExternalAgentSessionInvocation extends BaseToolInvocation<
 
     // Paginated output
     if (outputSource === 'none') {
-      sections.push('\nOutput: (none yet)');
+      sections.push(
+        info.messageCount || info.interrupted
+          ? '\nPrior output is not retained across restarts.'
+          : '\nOutput: (none yet)',
+      );
     } else {
       const lines = output.split('\n');
       const limit = this.params.output_limit ?? 50;
@@ -869,6 +978,25 @@ class ExternalAgentSessionInvocation extends BaseToolInvocation<
       returnDisplay: `Killed session: ${this.params.session_id}`,
     };
   }
+}
+
+const savedStatus = {
+  resume: 'saved (send to resume)',
+  unstarted: 'saved (send to start)',
+  unavailable: 'saved (cannot resume)',
+};
+
+function status(info: SessionInfo): string {
+  const state = info.recovery
+    ? savedStatus[info.recovery]
+    : info.busy
+      ? 'BUSY (processing)'
+      : 'idle';
+  return (
+    state +
+    (info.interrupted ? ' [interrupted]' : '') +
+    (info.saveError ? ` [save failed: ${info.saveError}]` : '')
+  );
 }
 
 // AUDITARIA_AGENT_SESSION: One-line preview truncation for discover output.
